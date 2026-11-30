@@ -205,6 +205,15 @@ func (e *QoderExecutor) SetAuthMetadataUpdater(updater func(context.Context, str
 // Identifier returns the executor identifier.
 func (e *QoderExecutor) Identifier() string { return "qoder" }
 
+// qoderIdentityGuardEnabled reports whether the outbound identity-sentence
+// guard (qoder.identity-guard, default on) should rewrite messages.
+func (e *QoderExecutor) qoderIdentityGuardEnabled() bool {
+	if e == nil || e.cfg == nil {
+		return true
+	}
+	return e.cfg.Qoder.IdentityGuardEnabled()
+}
+
 // PrepareRequest injects Qoder COSY credentials into the outgoing HTTP request.
 func (e *QoderExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
 	if req == nil {
@@ -817,6 +826,28 @@ func (e *QoderExecutor) buildQoderRequestBody(openaiBody []byte, modelKey string
 		}
 		if len(rebuiltMessages) == 0 && strings.TrimSpace(lastUser) != "" {
 			rebuiltMessages = append(rebuiltMessages, qoderBuildUserMessage(lastUser))
+		}
+	}
+
+	// Qoder's upstream gateway hard-rejects outbound text carrying a
+	// third-party agent identity sentence ("You are ZCode, ..."). Neutralize
+	// before the latest user text is copied into chat_context and the business
+	// name, otherwise the same sentence leaks through those copies.
+	if e.qoderIdentityGuardEnabled() {
+		hits := helps.NeutralizeQoderIdentityMessages(rebuiltMessages)
+		// The latest user turn is part of rebuiltMessages (the empty-history
+		// fallback appends it before this guard), so the pass above already
+		// counted its sentences. The standalone lastUser copy still must be
+		// rewritten for chat_context and the business name, but its hits are
+		// only added when no rebuilt message could have covered them.
+		if rewritten, n := helps.NeutralizeQoderIdentityText(lastUser); n > 0 {
+			lastUser = rewritten
+			if len(rebuiltMessages) == 0 {
+				hits += n
+			}
+		}
+		if hits > 0 {
+			log.Debugf("qoder executor: neutralized %d agent identity sentence(s) in outbound request (upstream 10605 brand gate)", hits)
 		}
 	}
 

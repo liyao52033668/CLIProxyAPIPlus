@@ -68,12 +68,36 @@ func newAuthFileTestContext(t *testing.T, body any) (*gin.Context, *httptest.Res
 	return ctx, rec
 }
 
-func TestTestAuthFileModelRequiresModel(t *testing.T) {
+func TestTestAuthFileModelEmptyModelUnknownAuthReturns404(t *testing.T) {
+	// An empty model falls back to the cheapest servable model, so the auth is
+	// resolved first; an unknown auth therefore reports 404 rather than 400.
 	h := &Handler{authManager: coreauth.NewManager(nil, nil, nil)}
 	ctx, rec := newAuthFileTestContext(t, map[string]any{"name": "a.json"})
 	h.TestAuthFileModel(ctx)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d body=%s", rec.Code, http.StatusNotFound, rec.Body.String())
+	}
+}
+
+func TestTestAuthFileModelEmptyModelWithoutRegisteredModels(t *testing.T) {
+	// The auth exists but serves no chat models, so an empty model cannot be
+	// resolved and the request is rejected as a missing model.
+	manager := coreauth.NewManager(nil, nil, nil)
+	if _, err := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       "auth-nomodels",
+		FileName: "nomodels.json",
+		Provider: "qoder",
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	h := &Handler{authManager: manager}
+	ctx, rec := newAuthFileTestContext(t, map[string]any{"name": "nomodels.json"})
+	h.TestAuthFileModel(ctx)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "model is required") {
+		t.Fatalf("body = %s", rec.Body.String())
 	}
 }
 
@@ -365,5 +389,88 @@ func TestTruncateProbePreview(t *testing.T) {
 	}
 	if got := truncateProbePreview("abcdefghij", 5); got != "abcde…" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func floatPtr(v float64) *float64 { return &v }
+
+func TestCheapestProbeModelPrefersZeroPriceFactor(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	const clientID = "cheapest-probe-zero"
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	reg.RegisterClient(clientID, "qoder", []*registry.ModelInfo{
+		{ID: "auto", Type: "qoder", PriceFactor: floatPtr(0.3)},
+		{ID: "smodel", Type: "qoder", PriceFactor: floatPtr(8.0)},
+		{ID: "hmodel", Type: "qoder", PriceFactor: floatPtr(0), IsFree: true},
+	})
+
+	h := &Handler{}
+	got := h.cheapestProbeModel(&coreauth.Auth{ID: clientID, Provider: "qoder"})
+	if got != "hmodel" {
+		t.Fatalf("cheapestProbeModel = %q, want %q", got, "hmodel")
+	}
+}
+
+func TestCheapestProbeModelFallsBackToIsFreeFlag(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	const clientID = "cheapest-probe-flag"
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	// No multiplier anywhere: the entitlement flag is the only free signal.
+	reg.RegisterClient(clientID, "qoder", []*registry.ModelInfo{
+		{ID: "auto", Type: "qoder", IsFree: false},
+		{ID: "entitled", Type: "qoder", IsFree: true},
+	})
+
+	h := &Handler{}
+	got := h.cheapestProbeModel(&coreauth.Auth{ID: clientID, Provider: "qoder"})
+	if got != "entitled" {
+		t.Fatalf("cheapestProbeModel = %q, want %q", got, "entitled")
+	}
+}
+
+func TestCheapestProbeModelPicksLowestMultiplier(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	const clientID = "cheapest-probe-lowest"
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	reg.RegisterClient(clientID, "qoder", []*registry.ModelInfo{
+		{ID: "smodel", Type: "qoder", PriceFactor: floatPtr(8.0)},
+		{ID: "qfmodel", Type: "qoder", PriceFactor: floatPtr(0.1)},
+		{ID: "unknown-price", Type: "qoder"},
+	})
+
+	h := &Handler{}
+	got := h.cheapestProbeModel(&coreauth.Auth{ID: clientID, Provider: "qoder"})
+	if got != "qfmodel" {
+		t.Fatalf("cheapestProbeModel = %q, want %q", got, "qfmodel")
+	}
+}
+
+func TestCheapestProbeModelSkipsMediaModels(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	const clientID = "cheapest-probe-media"
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	reg.RegisterClient(clientID, "qoder", []*registry.ModelInfo{
+		{ID: "gpt-image-1", Type: "qoder", PriceFactor: floatPtr(0)},
+		{ID: "auto", Type: "qoder", PriceFactor: floatPtr(0.3)},
+	})
+
+	h := &Handler{}
+	got := h.cheapestProbeModel(&coreauth.Auth{ID: clientID, Provider: "qoder"})
+	if got != "auto" {
+		t.Fatalf("cheapestProbeModel = %q, want %q (media models cannot be chat-probed)", got, "auto")
+	}
+}
+
+func TestCheapestProbeModelEmptyWhenNoModels(t *testing.T) {
+	h := &Handler{}
+	if got := h.cheapestProbeModel(&coreauth.Auth{ID: "cheapest-probe-none", Provider: "qoder"}); got != "" {
+		t.Fatalf("cheapestProbeModel = %q, want empty", got)
+	}
+	if got := h.cheapestProbeModel(nil); got != "" {
+		t.Fatalf("nil auth = %q, want empty", got)
 	}
 }

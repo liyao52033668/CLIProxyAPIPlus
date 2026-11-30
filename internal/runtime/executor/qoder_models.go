@@ -24,6 +24,25 @@ import (
 
 const qoderModelCatalogTTL = time.Hour
 
+// The model list is fetched under the desktop client identity on purpose. Only
+// the desktop response carries the promotional / anonymous models that Qoder
+// launches in its assistant and app scenes first (measured: the CLI identity
+// returns a `chat` bucket without them, the desktop identity returns the same
+// bucket plus the event entry). Inference itself keeps using the CLI identity,
+// which the upstream accepts for those keys, so the two identities never have
+// to agree.
+const (
+	qoderModelListClientTypeHeader = "Cosy-Clienttype"
+	qoderModelListClientType       = "10"
+)
+
+// qoderModelCatalogScenes are the response buckets whose entries describe
+// ordinary conversational models. Chat-like scenes overlap almost completely,
+// so merging them is deduplicated by key and only adds what the others are
+// missing. Scene-specific variants (quest/qwork/experts/qbot) are deliberately
+// excluded: they are per-scene model IDs, not general chat models.
+var qoderModelCatalogScenes = []string{"chat", "assistant", "app"}
+
 var (
 	sharedQoderModelContractCache = newQoderModelContractCache()
 	sharedQoderModelCatalogCache  = newQoderModelCatalogCache()
@@ -212,7 +231,7 @@ func fetchQoderModelArray(ctx context.Context, auth *cliproxyauth.Auth, cfg *con
 			return gjson.Result{}, false
 		}
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("Cosy-Clienttype", "5")
+		req.Header.Set(qoderModelListClientTypeHeader, qoderModelListClientType)
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
@@ -282,13 +301,57 @@ func qoderModelArray(body []byte) gjson.Result {
 			}
 		}
 	}
-	for _, path := range []string{"chat", "data", "models", "data.models", "data.list", "data.items", "result.models", "result.list"} {
+	// Merge the conversational scene buckets first; the legacy single-array
+	// paths below remain for responses that are not scene-keyed.
+	if merged := qoderMergeCatalogScenes(root); merged.IsArray() {
+		return merged
+	}
+	for _, path := range []string{"data", "models", "data.models", "data.list", "data.items", "result.models", "result.list"} {
 		result := root.Get(path)
 		if result.Exists() && result.IsArray() {
 			return result
 		}
 	}
 	return gjson.Result{}
+}
+
+// qoderMergeCatalogScenes merges the conversational scene buckets into one
+// deduplicated model array. The upstream repeats the same entries across
+// chat/assistant/app, so the union is mostly identical to the chat bucket; the
+// merge exists to pick up entries that only one scene carries (Qoder's
+// promotional models are first published in the assistant and app scenes).
+func qoderMergeCatalogScenes(root gjson.Result) gjson.Result {
+	if !root.Exists() || root.IsArray() {
+		return gjson.Result{}
+	}
+	entries := make([]string, 0, 24)
+	seen := make(map[string]struct{}, 24)
+	for _, scene := range qoderModelCatalogScenes {
+		bucket := root.Get(scene)
+		if !bucket.IsArray() {
+			continue
+		}
+		bucket.ForEach(func(_, entry gjson.Result) bool {
+			if !entry.IsObject() {
+				return true
+			}
+			key := normalizeQoderModelContractCacheKey(firstNonEmptyResult(entry,
+				"key", "id", "model_key", "modelKey", "model", "name"))
+			if key == "" {
+				return true
+			}
+			if _, exists := seen[key]; exists {
+				return true
+			}
+			seen[key] = struct{}{}
+			entries = append(entries, entry.Raw)
+			return true
+		})
+	}
+	if len(entries) == 0 {
+		return gjson.Result{}
+	}
+	return gjson.Parse("[" + strings.Join(entries, ",") + "]")
 }
 
 func qoderParseMaybeEncodedJSON(body []byte) gjson.Result {
@@ -466,6 +529,19 @@ func qoderModelInfoFromResult(value gjson.Result, now int64) *registry.ModelInfo
 	); maxCompletionTokens > 0 {
 		model.MaxCompletionTokens = maxCompletionTokens
 	}
+
+	// Billing signals. The upstream publishes price_factor for every entry, so
+	// keep it verbatim instead of inferring cost from the is_free flag: is_free
+	// only means "includes free entitlement" and can coexist with a non-zero
+	// multiplier. price_factor == 0 is the only reliable zero-cost signal.
+	// A JSON null passes gjson's Exists() but Float() decodes it to 0, which
+	// would wrongly mark a priced model as free, so only a real number is
+	// stored; null leaves PriceFactor nil (unknown).
+	if priceFactor := value.Get("price_factor"); priceFactor.Type == gjson.Number {
+		factor := priceFactor.Float()
+		model.PriceFactor = &factor
+	}
+	model.IsFree = value.Get("is_free").Bool()
 
 	return model
 }

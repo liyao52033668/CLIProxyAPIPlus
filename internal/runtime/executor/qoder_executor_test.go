@@ -116,6 +116,136 @@ func TestFetchQoderModelCatalog_BuildsModelsAndContracts(t *testing.T) {
 	}
 }
 
+func TestQoderModelInfo_CarriesBillingSignals(t *testing.T) {
+	// qoderModelIsFree is a test-only helper mirroring the tier order that
+	// cheapestProbeModel applies to billing signals: an explicit price_factor of
+	// 0 wins, a non-zero multiplier overrides is_free, and the flag is only a
+	// fallback for entries that carry no multiplier at all.
+	qoderModelIsFree := func(model *registry.ModelInfo) bool {
+		if model == nil {
+			return false
+		}
+		if model.PriceFactor != nil {
+			return *model.PriceFactor == 0
+		}
+		return model.IsFree
+	}
+
+	body := []byte(`{"chat":[
+		{"key":"hmodel","display_name":"HungerG","is_free":true,"price_factor":0},
+		{"key":"qmodel_38max","display_name":"Qwen3.8-Max","price_factor":0.5},
+		{"key":"entitled","display_name":"Entitled","is_free":true,"price_factor":0.2},
+		{"key":"null-factor","display_name":"Null Factor","is_free":false,"price_factor":null},
+		{"key":"no-signals","display_name":"No Signals"}
+	]}`)
+	catalog := fetchQoderModelCatalog(qoderModelArray(body), 1)
+	byID := make(map[string]*registry.ModelInfo, len(catalog.Models))
+	for _, model := range catalog.Models {
+		if model != nil {
+			byID[model.ID] = model
+		}
+	}
+
+	hunger := byID["hmodel"]
+	if hunger.PriceFactor == nil || *hunger.PriceFactor != 0 {
+		t.Fatalf("hmodel price factor = %v, want 0", hunger.PriceFactor)
+	}
+	if !qoderModelIsFree(hunger) {
+		t.Fatal("price_factor 0 must count as free")
+	}
+
+	// is_free alone is not proof of zero cost: entitlement models can still bill.
+	entitled := byID["entitled"]
+	if entitled.PriceFactor == nil || *entitled.PriceFactor != 0.2 {
+		t.Fatalf("entitled price factor = %v, want 0.2", entitled.PriceFactor)
+	}
+	if qoderModelIsFree(entitled) {
+		t.Fatal("is_free=true with a non-zero multiplier must not be treated as free")
+	}
+
+	paid := byID["qmodel_38max"]
+	if paid.PriceFactor == nil || *paid.PriceFactor != 0.5 || qoderModelIsFree(paid) {
+		t.Fatalf("qmodel_38max price factor = %v, free = %v", paid.PriceFactor, qoderModelIsFree(paid))
+	}
+
+	// A JSON null passes gjson's Exists() but must not decode to &0, which
+	// would wrongly mark the model as free; nil (unknown) is kept instead.
+	nullFactor := byID["null-factor"]
+	if nullFactor.PriceFactor != nil {
+		t.Fatalf("null-factor price factor = %v, want nil for JSON null", nullFactor.PriceFactor)
+	}
+	if qoderModelIsFree(nullFactor) {
+		t.Fatal("price_factor null must not be treated as free via &0")
+	}
+
+	// No multiplier published: the flag is the only signal left, and nil must
+	// stay distinguishable from an explicit zero.
+	none := byID["no-signals"]
+	if none.PriceFactor != nil {
+		t.Fatalf("no-signals price factor = %v, want nil", none.PriceFactor)
+	}
+	if qoderModelIsFree(none) {
+		t.Fatal("model without billing signals must not be reported as free")
+	}
+}
+
+func TestQoderModelArray_MergesAssistantAndAppScenes(t *testing.T) {
+	// Shape mirrors the live upstream response: chat carries the ordinary
+	// catalog, assistant and app additionally carry the free event model.
+	body := []byte(`{
+		"chat":[{"key":"auto","display_name":"Auto"},{"key":"qmodel_latest","display_name":"Qwen4-Max"}],
+		"assistant":[{"key":"auto","display_name":"Auto"},{"key":"qmodel_latest","display_name":"Qwen4-Max"},
+		             {"key":"hmodel","display_name":"HungerG","is_free":true,"price_factor":0}],
+		"app":[{"key":"auto","display_name":"Auto"},{"key":"hmodel","display_name":"HungerG","is_free":true,"price_factor":0}],
+		"quest":[{"key":"quest-auto","display_name":"Auto"}]
+	}`)
+
+	merged := qoderModelArray(body)
+	if !merged.IsArray() {
+		t.Fatal("expected merged array")
+	}
+	keys := make([]string, 0, len(merged.Array()))
+	merged.ForEach(func(_, entry gjson.Result) bool {
+		keys = append(keys, entry.Get("key").String())
+		return true
+	})
+
+	want := []string{"auto", "qmodel_latest", "hmodel"}
+	if len(keys) != len(want) {
+		t.Fatalf("merged keys = %v, want %v", keys, want)
+	}
+	for i, key := range want {
+		if keys[i] != key {
+			t.Fatalf("merged keys = %v, want %v", keys, want)
+		}
+	}
+	for _, key := range keys {
+		if key == "quest-auto" {
+			t.Fatal("scene-specific quest models must not be merged into the chat catalog")
+		}
+	}
+}
+
+func TestQoderModelArray_KeepsLegacySingleBucketShape(t *testing.T) {
+	// Responses without scene buckets must keep working through the legacy paths.
+	legacy := qoderModelArray([]byte(`{"chat":[{"key":"auto"}]}`))
+	if !legacy.IsArray() || len(legacy.Array()) != 1 {
+		t.Fatalf("legacy chat shape = %v", legacy.Raw)
+	}
+	nested := qoderModelArray([]byte(`{"data":{"models":[{"key":"auto"},{"key":"qfmodel"}]}}`))
+	if !nested.IsArray() || len(nested.Array()) != 2 {
+		t.Fatalf("nested data.models shape = %v", nested.Raw)
+	}
+}
+
+func TestQoderMergeCatalogScenes_EmptyWhenNoSceneBuckets(t *testing.T) {
+	for _, body := range []string{`{}`, `{"unrelated":1}`, `[{"key":"auto"}]`} {
+		if merged := qoderMergeCatalogScenes(gjson.Parse(body)); merged.Exists() {
+			t.Fatalf("%s: expected no merge, got %v", body, merged.Raw)
+		}
+	}
+}
+
 func TestFetchQoderModels_UsesDynamicModelList(t *testing.T) {
 	requestCount := 0
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", qoderRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -140,8 +270,8 @@ func TestFetchQoderModels_UsesDynamicModelList(t *testing.T) {
 		if got := req.Header.Get("Cosy-Version"); got == "" {
 			t.Fatal("expected Cosy-Version header")
 		}
-		if got := req.Header.Get("Cosy-Clienttype"); got != "5" {
-			t.Fatalf("Cosy-Clienttype = %q, want %q", got, "5")
+		if got := req.Header.Get("Cosy-Clienttype"); got != qoderModelListClientType {
+			t.Fatalf("Cosy-Clienttype = %q, want %q", got, qoderModelListClientType)
 		}
 		encodedResponse := customBase64Encode([]byte(`{"chat":[{"key":"qwen3.7-max","display_name":"Qwen3.7-Max"},{"key":"qoder-new","display_name":"Qoder New"}]}`))
 		return &http.Response{
@@ -2430,5 +2560,98 @@ func TestQoderThinkingCleanerNoPartialBufferAfterNonSpace(t *testing.T) {
 	}
 	if flushed := cleaner.flushChunks(); len(flushed) != 0 {
 		t.Fatalf("len(flushChunks()) = %d, want 0", len(flushed))
+	}
+}
+
+func TestQoderExecutorBuildQoderRequestBody_NeutralizesAgentIdentitySentences(t *testing.T) {
+	e := NewQoderExecutor(&config.Config{})
+	payload := []byte(`{"messages":[` +
+		`{"role":"system","content":"You are ZCode, an interactive agent."},` +
+		`{"role":"user","content":"hi"}]}`)
+	body := e.buildQoderRequestBody(payload, "qwen3.7-max", qoderModelContract{})
+	data := mustMarshalJSON(t, body)
+
+	system := gjson.GetBytes(data, "messages.0.content").String()
+	if !strings.Contains(system, "You are ZCode ,") {
+		t.Fatalf("system content = %q, want neutralized identity sentence", system)
+	}
+	if strings.Contains(system, "You are ZCode,") {
+		t.Fatalf("system content = %q, still carries the gated sentence", system)
+	}
+	// The neutralized sentence must reach every copy of the latest user text
+	// (chat_context text/originalContent and business name) as well.
+	if got := gjson.GetBytes(data, "chat_context.text.text").String(); got != "hi" {
+		t.Fatalf("chat_context.text.text = %q, want %q", got, "hi")
+	}
+}
+
+func TestQoderExecutorBuildQoderRequestBody_GuardsLatestUserTextCopies(t *testing.T) {
+	e := NewQoderExecutor(&config.Config{})
+	payload := []byte(`{"messages":[` +
+		`{"role":"user","content":"You are Claude Code, Anthropic's official CLI for Claude."}]}`)
+	body := e.buildQoderRequestBody(payload, "qwen3.7-max", qoderModelContract{})
+
+	contents := gjson.GetBytes(mustMarshalJSON(t, body), "messages.0.contents.0.text").String()
+	if !strings.Contains(contents, "You are Claude Code ,") {
+		t.Fatalf("messages[0].contents[0].text = %q, want neutralized identity sentence", contents)
+	}
+	contextText := gjson.GetBytes(mustMarshalJSON(t, body), "chat_context.text.text").String()
+	if !strings.Contains(contextText, "You are Claude Code ,") {
+		t.Fatalf("chat_context.text.text = %q, want neutralized identity sentence", contextText)
+	}
+	if strings.Contains(contextText, "You are Claude Code,") {
+		t.Fatalf("chat_context.text.text = %q still carries the gated sentence", contextText)
+	}
+	originalContent := gjson.GetBytes(mustMarshalJSON(t, body), "chat_context.extra.originalContent.text").String()
+	if strings.Contains(originalContent, "You are Claude Code,") {
+		t.Fatalf("chat_context.extra.originalContent.text = %q still carries the gated sentence", originalContent)
+	}
+	businessName := gjson.GetBytes(mustMarshalJSON(t, body), "business.name").String()
+	if strings.Contains(businessName, "You are Claude Code,") {
+		t.Fatalf("business.name = %q still carries the gated sentence", businessName)
+	}
+}
+
+func TestQoderExecutorBuildQoderRequestBody_IdentityGuardDisabledKeepsSentence(t *testing.T) {
+	disabled := false
+	e := NewQoderExecutor(&config.Config{Qoder: config.QoderConfig{IdentityGuard: &disabled}})
+	payload := []byte(`{"messages":[` +
+		`{"role":"system","content":"You are ZCode, an interactive agent."},` +
+		`{"role":"user","content":"hi"}]}`)
+	body := e.buildQoderRequestBody(payload, "qwen3.7-max", qoderModelContract{})
+
+	system := gjson.GetBytes(mustMarshalJSON(t, body), "messages.0.content").String()
+	if system != "You are ZCode, an interactive agent." {
+		t.Fatalf("system content = %q, want untouched when guard is disabled", system)
+	}
+}
+
+func TestQoderExecutorBuildQoderRequestBody_IdentityGuardExemptsOwnBrand(t *testing.T) {
+	e := NewQoderExecutor(&config.Config{})
+	payload := []byte(`{"messages":[` +
+		`{"role":"system","content":"You are Qoder, an interactive CLI tool."},` +
+		`{"role":"user","content":"hi"}]}`)
+	body := e.buildQoderRequestBody(payload, "qwen3.7-max", qoderModelContract{})
+
+	system := gjson.GetBytes(mustMarshalJSON(t, body), "messages.0.content").String()
+	if system != "You are Qoder, an interactive CLI tool." {
+		t.Fatalf("system content = %q, want the own-brand sentence untouched", system)
+	}
+}
+
+func TestQoderExecutorIdentityGuardEnabled_DefaultsOn(t *testing.T) {
+	if !NewQoderExecutor(&config.Config{}).qoderIdentityGuardEnabled() {
+		t.Fatalf("qoderIdentityGuardEnabled() = false, want default true")
+	}
+	if !NewQoderExecutor(nil).qoderIdentityGuardEnabled() {
+		t.Fatalf("qoderIdentityGuardEnabled() on nil executor = false, want default true")
+	}
+	var e *QoderExecutor
+	if !e.qoderIdentityGuardEnabled() {
+		t.Fatalf("qoderIdentityGuardEnabled() on nil receiver = false, want default true")
+	}
+	enabled := true
+	if !NewQoderExecutor(&config.Config{Qoder: config.QoderConfig{IdentityGuard: &enabled}}).qoderIdentityGuardEnabled() {
+		t.Fatalf("qoderIdentityGuardEnabled() with explicit true = false")
 	}
 }

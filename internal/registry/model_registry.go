@@ -95,6 +95,17 @@ type ModelInfo struct {
 	// array (e.g., openai-compatibility.*.models[], *-api-key.models[]).
 	// UserDefined models have thinking configuration passed through without validation.
 	UserDefined bool `json:"-"`
+
+	// PriceFactor is the provider's credit multiplier for this model when the
+	// upstream publishes one (Qoder does). A value of exactly 0 means the model
+	// is free to call, which is stricter than a "has free entitlement" flag: an
+	// entitlement model can still bill at a non-zero multiplier. Nil means the
+	// provider did not report a multiplier, so nothing can be concluded.
+	PriceFactor *float64 `json:"-"`
+	// IsFree reports the provider's "includes free entitlement" flag. It is
+	// weaker than PriceFactor == 0 and must not be used alone to decide a model
+	// is free of charge.
+	IsFree bool `json:"-"`
 }
 
 // ModelConfig holds optional runtime overrides for a model definition.
@@ -774,6 +785,10 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 			copyThinking.Levels = append([]string(nil), model.Thinking.Levels...)
 		}
 		copyModel.Thinking = &copyThinking
+	}
+	if model.PriceFactor != nil {
+		copyPriceFactor := *model.PriceFactor
+		copyModel.PriceFactor = &copyPriceFactor
 	}
 	if model.Config != nil {
 		copyConfig := *model.Config

@@ -72,14 +72,23 @@ func (h *Handler) TestAuthFileModel(c *gin.Context) {
 	}
 
 	model := strings.TrimSpace(body.Model)
-	if model == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "model is required"})
-		return
-	}
 
 	auth := h.findAuthForModelTest(body)
 	if auth == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
+		return
+	}
+
+	// An empty model means "pick the cheapest model this credential can serve".
+	// Probing a free model answers the only question this endpoint asks -- is the
+	// credential and its channel alive -- without spending credits; probing a
+	// paid model on a zero-balance account returns 403/112 and looks like a broken
+	// credential.
+	if model == "" {
+		model = h.cheapestProbeModel(auth)
+	}
+	if model == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "model is required"})
 		return
 	}
 
@@ -502,6 +511,71 @@ func hasAuthFileChatEndpoint(endpoints []string) bool {
 		}
 	}
 	return false
+}
+
+// cheapestProbeModel picks the least expensive model the credential can serve.
+//
+// The probe only needs to prove that the credential and its channel work, so
+// cost matters: a zero-balance account probed with a paid model returns an
+// upstream quota rejection that is indistinguishable from a broken credential.
+// Ordering is strict -- an explicit price_factor of 0 wins, then the provider's
+// "includes free entitlement" flag, and only then the first chat-capable model.
+// Returns "" when the credential has no registered chat models at all, so the
+// caller can report the missing model instead of guessing.
+func (h *Handler) cheapestProbeModel(auth *coreauth.Auth) string {
+	if h == nil || auth == nil || strings.TrimSpace(auth.ID) == "" {
+		return ""
+	}
+	models := registry.GetGlobalRegistry().GetModelsForClient(auth.ID)
+	if len(models) == 0 {
+		return ""
+	}
+
+	provider := strings.TrimSpace(auth.Provider)
+	baseCandidates := make([]*registry.ModelInfo, 0, len(models))
+	for _, model := range models {
+		if model == nil {
+			continue
+		}
+		id := strings.TrimSpace(model.ID)
+		if id == "" {
+			continue
+		}
+		if kind, _ := authFileProbeMediaKind(id, provider); kind != "" {
+			continue
+		}
+		if len(model.SupportedEndpoints) > 0 && !hasAuthFileChatEndpoint(model.SupportedEndpoints) {
+			continue
+		}
+		baseCandidates = append(baseCandidates, model)
+	}
+	if len(baseCandidates) == 0 {
+		return ""
+	}
+
+	// Tier 1: the upstream explicitly priced this model at zero.
+	for _, model := range baseCandidates {
+		if model.PriceFactor != nil && *model.PriceFactor == 0 {
+			return strings.TrimSpace(model.ID)
+		}
+	}
+	// Tier 2: the provider advertises a free entitlement but no multiplier.
+	for _, model := range baseCandidates {
+		if model.PriceFactor == nil && model.IsFree {
+			return strings.TrimSpace(model.ID)
+		}
+	}
+	// Tier 3: cheapest published multiplier, then registration order.
+	cheapest := baseCandidates[0]
+	for _, model := range baseCandidates[1:] {
+		if model.PriceFactor == nil {
+			continue
+		}
+		if cheapest.PriceFactor == nil || *model.PriceFactor < *cheapest.PriceFactor {
+			cheapest = model
+		}
+	}
+	return strings.TrimSpace(cheapest.ID)
 }
 
 // authFileProbeModelBase strips optional provider prefixes (e.g. "xai/grok-imagine-image").

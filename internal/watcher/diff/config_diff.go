@@ -109,6 +109,11 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		changes = append(changes, fmt.Sprintf("devin.sensitive-words: updated (%d -> %d entries)", len(oldCfg.Devin.SensitiveWords), len(newCfg.Devin.SensitiveWords)))
 	}
 
+	// Qoder outbound identity-sentence guard
+	if oldCfg.Qoder.IdentityGuardEnabled() != newCfg.Qoder.IdentityGuardEnabled() {
+		changes = append(changes, fmt.Sprintf("qoder.identity-guard: %t -> %t", oldCfg.Qoder.IdentityGuardEnabled(), newCfg.Qoder.IdentityGuardEnabled()))
+	}
+
 	if oldCfg.Routing.Strategy != newCfg.Routing.Strategy {
 		changes = append(changes, fmt.Sprintf("routing.strategy: %s -> %s", oldCfg.Routing.Strategy, newCfg.Routing.Strategy))
 	}

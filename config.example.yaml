@@ -286,18 +286,18 @@ ws-auth: true
 #                                 # by adding "fingerprint_profile": "<value>" to that account's auth JSON file.
 
 # Qoder provider behavior.
-qoder:
-  # Qoder's upstream gateway hard-rejects outbound text that declares a
-  # third-party agent identity ("You are ZCode,", "You are Claude Code,",
-  # "powered by DeepSeek Harness.") by returning an embedded 10605 queue
-  # envelope that never releases, which surfaces to clients as an endless
-  # queue / 429 after the retry budget runs out. When enabled, one space is
-  # inserted before the trailing comma/period of each matched sentence, which
-  # breaks the literal match while keeping the brand name, word order and
-  # meaning intact. Qoder's own identity sentence is exempt, so requests
-  # without a third-party brand sentence are sent byte-identical.
-  # Default: true.
-  identity-guard: true
+# qoder:
+#   # Qoder's upstream gateway hard-rejects outbound text that declares a
+#   # third-party agent identity ("You are ZCode,", "You are Claude Code,",
+#   # "powered by DeepSeek Harness.") by returning an embedded 10605 queue
+#   # envelope that never releases, which surfaces to clients as an endless
+#   # queue / 429 after the retry budget runs out. When enabled, one space is
+#   # inserted before the trailing comma/period of each matched sentence, which
+#   # breaks the literal match while keeping the brand name, word order and
+#   # meaning intact. Qoder's own identity sentence is exempt, so requests
+#   # without a third-party brand sentence are sent byte-identical.
+#   # Default: true.
+#   identity-guard: true
 
 # Devin provider behavior.
 # devin:
