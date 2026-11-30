@@ -315,6 +315,10 @@ type Manager struct {
 	requestRetry        atomic.Int32
 	maxRetryCredentials atomic.Int32
 	maxRetryInterval    atomic.Int64
+	// maxRetryCredentialsPerProvider caps how many API-key credentials of one
+	// provider group a single request may attempt. Zero (default) keeps the
+	// previous behaviour where only the global credential limit applies.
+	maxRetryCredentialsPerProvider atomic.Int32
 
 	// oauthModelAlias stores global OAuth model alias mappings (alias -> upstream name) keyed by channel.
 	oauthModelAlias atomic.Value

@@ -343,7 +343,8 @@ func (m *Manager) availableAuthsForRouteModel(auths []*Auth, provider, routeMode
 				providerForError = ""
 			}
 			resetIn := max(earliest.Sub(now), 0)
-			return nil, newModelCooldownError(routeModel, providerForError, resetIn)
+			cause, signals := latestCooldownCandidateCauseAndSignals(auths, routeModel)
+			return nil, newModelCooldownErrorForCandidates(routeModel, providerForError, resetIn, cause, signals)
 		}
 		if unauthorizedCount == len(auths) && len(auths) > 0 {
 			return nil, newTerminalAuthUnavailableError(latestUnauthorizedCandidateError(auths))
@@ -777,6 +778,28 @@ func (m *Manager) SetRetryConfig(retry int, maxRetryInterval time.Duration, maxR
 	m.requestRetry.Store(int32(retry))
 	m.maxRetryCredentials.Store(int32(maxRetryCredentials))
 	m.maxRetryInterval.Store(maxRetryInterval.Nanoseconds())
+}
+
+// SetMaxRetryCredentialsPerProvider sets the per-provider-group credential
+// attempt cap. Exposed separately from SetRetryConfig so existing callers keep
+// their argument order.
+func (m *Manager) SetMaxRetryCredentialsPerProvider(limit int) {
+	if m == nil {
+		return
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	m.maxRetryCredentialsPerProvider.Store(int32(limit))
+}
+
+// newProviderAttemptCounter returns a request-scoped counter honoring the
+// configured per-provider cap, or nil when the cap is disabled.
+func (m *Manager) newProviderAttemptCounter() *providerAttemptCounter {
+	if m == nil {
+		return nil
+	}
+	return newProviderAttemptCounter(int(m.maxRetryCredentialsPerProvider.Load()))
 }
 
 // RegisterExecutor registers a provider executor with the manager.

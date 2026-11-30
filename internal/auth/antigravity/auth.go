@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
@@ -301,7 +302,7 @@ func (o *AntigravityAuth) FetchProjectID(ctx context.Context, accessToken string
 			return "", err
 		}
 		if projectID == "" {
-			return "", fmt.Errorf("project id not found in loadCodeAssist or onboardUser response")
+			return "", fmt.Errorf("%w: no project_id in loadCodeAssist or onboardUser response", ErrProjectIDNotFound)
 		}
 		return projectID, nil
 	}
@@ -323,7 +324,7 @@ func (o *AntigravityAuth) OnboardUser(ctx context.Context, accessToken, tierID s
 		return "", fmt.Errorf("marshal request body: %w", errMarshal)
 	}
 
-	maxAttempts := 5
+	maxAttempts := 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		log.Debugf("Polling attempt %d/%d", attempt, maxAttempts)
 
@@ -379,10 +380,19 @@ func (o *AntigravityAuth) OnboardUser(ctx context.Context, accessToken, tierID s
 					return projectID, nil
 				}
 
-				return "", fmt.Errorf("no project_id in response")
+				return "", fmt.Errorf("%w: no project_id in response", ErrProjectIDNotFound)
 			}
 
-			time.Sleep(2 * time.Second)
+			// Randomized 3-6s delay between onboarding polls: a fixed cadence is
+			// a machine-like signature on a flow a real client drives by hand.
+			jitter := time.Duration(3000+rand.IntN(3000)) * time.Millisecond
+			timer := time.NewTimer(jitter)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
 			continue
 		}
 

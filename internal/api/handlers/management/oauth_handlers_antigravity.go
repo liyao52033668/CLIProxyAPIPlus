@@ -95,11 +95,16 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		projectID := ""
 		if accessToken != "" {
 			fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
-			if errProject != nil {
-				log.Warnf("antigravity: failed to fetch project ID: %v", errProject)
+			defaultProjectID := ""
+			if cfg != nil {
+				defaultProjectID = cfg.Antigravity.DefaultProjectID
+			}
+			resolvedProjectID, errResolve := antigravity.ResolveProjectID(email, fetchedProjectID, errProject, defaultProjectID)
+			if errResolve != nil {
+				log.Warnf("antigravity: failed to fetch project ID: %v", errResolve)
 			} else {
-				projectID = fetchedProjectID
-				log.Infof("antigravity: obtained project ID %s", projectID)
+				projectID = resolvedProjectID
+				log.Infof("antigravity: using project ID %s", projectID)
 			}
 		}
 

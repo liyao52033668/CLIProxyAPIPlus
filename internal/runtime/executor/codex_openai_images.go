@@ -110,7 +110,7 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 	}
 
 	url := helps.JoinBaseURL(baseURL, "/responses")
-	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body)
+	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body, false)
 	if errCache != nil {
 		return resp, errCache
 	}
@@ -199,7 +199,7 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 	}
 
 	url := helps.JoinBaseURL(baseURL, "/responses")
-	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body)
+	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body, false)
 	if errCache != nil {
 		return nil, errCache
 	}
@@ -940,7 +940,7 @@ func (e *CodexExecutor) executeDirectOpenAIImage(ctx context.Context, auth *clip
 	defer reporter.TrackFailure(ctx, &err)
 
 	url := helps.JoinBaseURL(baseURL, endpointPath)
-	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body)
+	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body, false)
 	if errCache != nil {
 		return resp, errCache
 	}
@@ -1008,7 +1008,7 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 	defer reporter.TrackFailure(ctx, &err)
 
 	url := helps.JoinBaseURL(baseURL, endpointPath)
-	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body)
+	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body, false)
 	if errCache != nil {
 		return nil, errCache
 	}

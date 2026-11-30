@@ -311,6 +311,9 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	body = disableThinkingIfToolChoiceForced(body)
 	body = normalizeClaudeSamplingForUpstream(body, oauthToken)
 	body = ensureClaudeThinkingDisplay(body)
+	// tool_addition/tool_removal are Anthropic-only block types; third-party
+	// Anthropic-compatible upstreams reject them outright.
+	body = helps.DropAnthropicOnlyContentBlocks(body, baseURL)
 
 	// Auto-inject cache_control if missing (optimization for ClawdBot/clients without caching support)
 	if countCacheControls(body) == 0 {
@@ -462,6 +465,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	body = disableThinkingIfToolChoiceForced(body)
 	body = normalizeClaudeSamplingForUpstream(body, oauthToken)
 	body = ensureClaudeThinkingDisplay(body)
+	// tool_addition/tool_removal are Anthropic-only block types; third-party
+	// Anthropic-compatible upstreams reject them outright.
+	body = helps.DropAnthropicOnlyContentBlocks(body, baseURL)
 
 	// Auto-inject cache_control if missing (optimization for ClawdBot/clients without caching support)
 	if countCacheControls(body) == 0 {
@@ -508,6 +514,24 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		return nil, toStatusErr(errDo)
 	}
 	decodedBody := httpResp.Body
+	// Anthropic can answer a streamed Messages call with HTTP 200 and then reject
+	// it with a rate_limit_error before any output. While nothing has reached the
+	// client, that refusal still belongs to the credential, so with buffering on
+	// the output-free head of the stream is held and the request can fail over.
+	var streamBody io.Reader = decodedBody
+	if e.cfg != nil && e.cfg.Claude.StreamBootstrapBuffering {
+		bootstrap := helps.ReadClaudeStreamBootstrap(decodedBody)
+		if bootstrap.RateLimit != nil {
+			helps.AppendAPIResponseChunk(ctx, e.cfg, bootstrap.Held)
+			if errClose := decodedBody.Close(); errClose != nil {
+				log.Errorf("claude executor: close response body error: %v", errClose)
+			}
+			reporter.PublishFailure(ctx, &statusErr{code: http.StatusTooManyRequests, msg: string(bootstrap.RateLimit)})
+			upstreamErr := helps.UpstreamStatusError{Code: http.StatusTooManyRequests, Msg: string(bootstrap.RateLimit)}
+			return nil, classifyClaudeUpstreamError(upstreamErr, httpResp.Header, e.modelLevelCooling())
+		}
+		streamBody = bootstrap.Stream
+	}
 	out := make(chan cliproxyexecutor.StreamChunk, 16)
 	go func() {
 		defer close(out)
@@ -517,7 +541,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 		// If from == to (Claude → Claude), directly forward the SSE stream without translation
 		if from == to {
-			scanner := bufio.NewScanner(decodedBody)
+			scanner := bufio.NewScanner(streamBody)
 			scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
 			var upstreamMessageID string
 			var upstreamStreamErr error
@@ -583,7 +607,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 
 		// For other formats, use translation
-		scanner := bufio.NewScanner(decodedBody)
+		scanner := bufio.NewScanner(streamBody)
 		scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
 		var param any
 		var upstreamMessageID string
@@ -1201,6 +1225,7 @@ func applyClaudeHeadersWithBaseline(r *http.Request, auth *cliproxyauth.Auth, ap
 		// A confirmed native caller's UA extensions belong to this request only;
 		// the stored device profile keeps just the stable identity fields.
 		helps.ApplyClaudeDeviceProfileHeaders(r, deviceProfile, helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent"))
+		forwardNativeClaudeCodeHeaders(r, incomingHeaders)
 	} else {
 		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg)
 	}
@@ -1230,6 +1255,32 @@ func applyClaudeHeadersWithBaseline(r *http.Request, auth *cliproxyauth.Auth, ap
 func claudeThinkingDisplaySet(body []byte) bool {
 	display := gjson.GetBytes(body, "thinking.display")
 	return display.Type == gjson.String && strings.TrimSpace(display.String()) != ""
+}
+
+// nativeClaudeCodePassthroughHeaders lists request headers that a real Claude
+// Code client sends on every request and that third-party clients do not.
+// Forwarding them keeps a native caller's traffic indistinguishable from a
+// direct client (issue #7066); callers that lack a value simply forward nothing.
+var nativeClaudeCodePassthroughHeaders = []string{
+	"X-Claude-Code-Sandy-Plover",
+	"Anthropic-Dispatch-Id",
+	"X-Claude-Code-Prompt-Id",
+	"Anthropic-Usage-Limit",
+}
+
+// forwardNativeClaudeCodeHeaders copies Claude Code's native per-request
+// headers onto the upstream request. Native-client confirmation is established
+// by the caller through the device-profile path; this function only maps values
+// that are already present, so a non-native caller is never augmented.
+func forwardNativeClaudeCodeHeaders(r *http.Request, incomingHeaders http.Header) {
+	if r == nil || incomingHeaders == nil {
+		return
+	}
+	for _, headerName := range nativeClaudeCodePassthroughHeaders {
+		if val := helps.HeaderValueCaseInsensitive(incomingHeaders, headerName); val != "" {
+			r.Header.Set(headerName, val)
+		}
+	}
 }
 
 func claudeCreds(a *cliproxyauth.Auth) (apiKey, baseURL string) {

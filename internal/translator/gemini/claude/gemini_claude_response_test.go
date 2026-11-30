@@ -706,15 +706,17 @@ func TestConvertGeminiResponseToClaudeStream_Issue6409_SplitTrailingSignature(t 
 		t.Fatalf("expected block 0 text stop, got: %s", outputText)
 	}
 
-	// Block 1: trailing carrier thinking block
-	if !strings.Contains(outputText, `{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}`) {
-		t.Fatalf("expected block 1 trailing carrier thinking, got: %s", outputText)
+	// The trailing detached signature must not open a thinking block after
+	// visible text: Anthropic requires thinking blocks to precede text, and
+	// Claude Code reads an empty result from a trailing carrier block (#6835).
+	if strings.Contains(outputText, `{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}`) {
+		t.Fatalf("trailing detached signature must not open a thinking block after text, got: %s", outputText)
 	}
-	if !strings.Contains(outputText, `{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"sig-stream-trailing"}}`) {
-		t.Fatalf("expected block 1 signature_delta, got: %s", outputText)
+	if strings.Contains(outputText, `sig-stream-trailing`) {
+		t.Fatalf("trailing detached signature must be dropped, got: %s", outputText)
 	}
-	if !strings.Contains(outputText, `{"type":"content_block_stop","index":1}`) {
-		t.Fatalf("expected block 1 stop, got: %s", outputText)
+	if !strings.Contains(outputText, `"type":"message_delta"`) {
+		t.Fatalf("expected the stream to still terminate normally, got: %s", outputText)
 	}
 }
 

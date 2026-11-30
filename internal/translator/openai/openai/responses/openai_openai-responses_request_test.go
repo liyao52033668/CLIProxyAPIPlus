@@ -23,14 +23,26 @@ func prettyJSONForTest(raw []byte) string {
 func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ConvertsStructuredCustomToolImageOutput(t *testing.T) {
 	raw := []byte(`{"input":[{"type":"custom_tool_call","call_id":"call_image","name":"view_image","input":"{}"},{"type":"custom_tool_call_output","call_id":"call_image","output":"[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA==\",\"detail\":\"original\"}]"}]}`)
 	out := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("kimi-k2.6", raw, false)
-	content := gjson.GetBytes(out, "messages.1.content")
-	if !content.IsArray() {
-		t.Fatalf("content should be an array, got %s", content.Raw)
+
+	// The tool message carries text only: a Chat Completions tool message may not
+	// hold images, and strictly implementing upstreams reject that outright.
+	toolContent := gjson.GetBytes(out, "messages.1.content")
+	if toolContent.IsArray() {
+		t.Fatalf("tool content must stay text, got %s", toolContent.Raw)
 	}
-	if got := content.Get("0.image_url.url").String(); got != "data:image/png;base64,AA==" {
+
+	// The image travels on the following user turn instead.
+	if got := gjson.GetBytes(out, "messages.2.role").String(); got != "user" {
+		t.Fatalf("messages.2.role = %q, want user", got)
+	}
+	userContent := gjson.GetBytes(out, "messages.2.content")
+	if !userContent.IsArray() {
+		t.Fatalf("user content should be an array, got %s", userContent.Raw)
+	}
+	if got := userContent.Get("0.image_url.url").String(); got != "data:image/png;base64,AA==" {
 		t.Fatalf("image URL = %q", got)
 	}
-	if got := content.Get("0.image_url.detail").String(); got != "high" {
+	if got := userContent.Get("0.image_url.detail").String(); got != "high" {
 		t.Fatalf("image detail = %q, want high", got)
 	}
 }

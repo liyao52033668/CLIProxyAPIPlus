@@ -27,14 +27,37 @@ const (
 // reasoning items whose IDs exceed the Codex limit, and deterministically shortens
 // other overlong input item IDs.
 func SanitizeCodexInputItemIDs(body []byte) []byte {
+	return SanitizeCodexInputItemIDsWithCompat(body, false)
+}
+
+// SanitizeCodexInputItemIDsWithCompat is SanitizeCodexInputItemIDs for a model
+// whose compatibility mode may be enabled. A compatible upstream issues its own
+// item IDs and some exceed the Codex limit, so with isCompat an overlong ID is
+// kept verbatim: it is neither prefixed nor shortened, and encrypted reasoning
+// carrying one is not removed. Rewriting it would hand the provider a history
+// different from the one it returned.
+func SanitizeCodexInputItemIDsWithCompat(body []byte, isCompat bool) []byte {
 	input := util.GetGJSONBytesNoCopy(body, "input")
 	if !input.IsArray() {
 		return body
 	}
 
 	items := input.Array()
+	// verbatim reports whether an item's ID must be forwarded untouched. The rule
+	// keys on the original ID length alone, so it does not depend on a provider,
+	// item type, or ID prefix.
+	verbatim := func(item gjson.Result) bool {
+		if !isCompat {
+			return false
+		}
+		itemID := item.Get("id")
+		return itemID.Type == gjson.String && len([]rune(itemID.String())) > codexInputItemIDLimit
+	}
 	idStates := make(map[string]uint8, len(items))
 	for _, item := range items {
+		if verbatim(item) {
+			continue
+		}
 		if shouldDropCodexEncryptedReasoningItem(item) {
 			continue
 		}
@@ -61,6 +84,10 @@ func SanitizeCodexInputItemIDs(body []byte) []byte {
 	rebuilt := make([]string, 0, len(items))
 	changed := false
 	for _, item := range items {
+		if verbatim(item) {
+			rebuilt = append(rebuilt, item.Raw)
+			continue
+		}
 		if shouldDropCodexEncryptedReasoningItem(item) {
 			changed = true
 			continue

@@ -131,13 +131,20 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	// configured overrides and filters always win over restored replay state.
 	requestPayload = helps.ApplyPayloadConfigWithRequest(e.cfg, baseModel, "antigravity", from.String(), "request", requestPayload, originalTranslated, requestedModel, requestPath, opts.Headers)
 
-	httpReq, errReq := e.buildRequest(ctx, auth, token, baseModel, requestPayload, false, opts.Alt, baseURL, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
+	httpReq, plainPayload, errReq := e.buildRequestWithPlainBody(ctx, auth, token, baseModel, requestPayload, false, opts.Alt, baseURL, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
 	if errReq != nil {
 		err = errReq
 		return resp, err
 	}
 
-	httpResp, errDo := httpClient.Do(httpReq)
+	refusalKey := helps.FingerprintAntigravityRequest(antigravityAuthID(auth), baseModel, requestPayload)
+	if remaining, strikes, blocked := helps.DefaultAntigravity429Guard.Check(refusalKey); blocked {
+		err = helps.BuildAntigravityRefusalReplayError(remaining, strikes)
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
+		return resp, err
+	}
+
+	httpResp, errDo := doAntigravityRequest(httpClient, httpReq, plainPayload)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		if errors.Is(errDo, context.Canceled) || errors.Is(errDo, context.DeadlineExceeded) {
@@ -182,6 +189,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 
 	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 		log.Debugf("antigravity executor: upstream error status: %d, body: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), bodyBytes))
+		recordAntigravitySoft429Refusal(refusalKey, httpResp.StatusCode, httpResp.Header, bodyBytes)
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, httpResp.StatusCode, bodyBytes); errClear != nil {
 			// Report the upstream failure rather than the cleanup failure.
 			logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
@@ -347,13 +355,20 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 		}
 	}
 	requestPayload = ensureAntigravityGeminiBoundaryUserContent(baseModel, requestPayload)
-	httpReq, errReq := e.buildRequest(ctx, auth, token, baseModel, requestPayload, true, opts.Alt, baseURL, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
+	httpReq, plainPayload, errReq := e.buildRequestWithPlainBody(ctx, auth, token, baseModel, requestPayload, true, opts.Alt, baseURL, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
 	if errReq != nil {
 		err = errReq
 		return resp, err
 	}
 
-	httpResp, errDo := httpClient.Do(httpReq)
+	refusalKey := helps.FingerprintAntigravityRequest(antigravityAuthID(auth), baseModel, requestPayload)
+	if remaining, strikes, blocked := helps.DefaultAntigravity429Guard.Check(refusalKey); blocked {
+		err = helps.BuildAntigravityRefusalReplayError(remaining, strikes)
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
+		return resp, err
+	}
+
+	httpResp, errDo := doAntigravityRequest(httpClient, httpReq, plainPayload)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		if errors.Is(errDo, context.Canceled) || errors.Is(errDo, context.DeadlineExceeded) {
@@ -382,6 +397,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 			return resp, err
 		}
 		helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
+		recordAntigravitySoft429Refusal(refusalKey, httpResp.StatusCode, httpResp.Header, bodyBytes)
 		if httpResp.StatusCode == http.StatusTooManyRequests {
 			decision := decideAntigravity429WithHeaders(httpResp.Header, bodyBytes)
 

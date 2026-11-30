@@ -1190,6 +1190,30 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 	return resumed
 }
 
+// latestCooldownCandidateCauseAndSignals returns the most recent recorded
+// upstream error and its associated rate-limit signals from the same candidate,
+// ensuring consistency between the error body and the 429 headers.
+func latestCooldownCandidateCauseAndSignals(auths []*Auth, model string) (error, map[string]string) {
+	var latestErr error
+	var latestSignals map[string]string
+	var latestTime time.Time
+	for _, candidate := range auths {
+		if candidate == nil {
+			continue
+		}
+		cause := cooldownCauseForAuth(candidate, model)
+		if cause == nil {
+			continue
+		}
+		if latestErr == nil || cause.updatedAt.After(latestTime) {
+			latestTime = cause.updatedAt
+			latestErr = cause.err
+			latestSignals = candidate.Quota.Signals
+		}
+	}
+	return latestErr, latestSignals
+}
+
 // latestUnauthorizedCandidateError returns the most recent unauthorized
 // failure error among the given candidates, for use as a terminal error cause.
 func latestUnauthorizedCandidateError(auths []*Auth) error {

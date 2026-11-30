@@ -11,10 +11,12 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	. "github.com/router-for-me/CLIProxyAPI/v7/internal/constant"
@@ -532,6 +534,10 @@ func (h *ClaudeCodeAPIHandler) forwardClaudeStreamWithState(c *gin.Context, flus
 type claudeErrorDetail struct {
 	Type    string `json:"type"`
 	Message string `json:"message"`
+	// Details carries upstream error.details verbatim. Claude Code reads
+	// details.error_code (e.g. "thread_not_found") to decide how to recover,
+	// so rebuilding the error with only type and message loses that signal.
+	Details json.RawMessage `json:"details,omitempty"`
 }
 
 type claudeErrorResponse struct {
@@ -539,9 +545,25 @@ type claudeErrorResponse struct {
 	Error claudeErrorDetail `json:"error"`
 }
 
+// claudeErrorDetailsFromText returns the upstream error.details object, if any.
+// The raw bytes are validated inside the envelope they will be written into so
+// a value json.Marshal rejects can never erase the error body.
+func claudeErrorDetailsFromText(errText string) json.RawMessage {
+	details := gjson.Get(strings.TrimSpace(errText), "error.details")
+	if !details.IsObject() {
+		return nil
+	}
+	raw := json.RawMessage(details.Raw)
+	if !json.Valid(append(append([]byte(`{"error":{"details":`), raw...), []byte(`}}`)...)) {
+		return nil
+	}
+	return raw
+}
+
 func (h *ClaudeCodeAPIHandler) toClaudeError(msg *interfaces.ErrorMessage) claudeErrorResponse {
 	errType := "api_error"
 	errMessage := ""
+	var details json.RawMessage
 	if msg != nil && msg.Error != nil {
 		errMessage = msg.Error.Error()
 		if raw := strings.TrimSpace(errMessage); gjson.Valid(raw) {
@@ -555,6 +577,17 @@ func (h *ClaudeCodeAPIHandler) toClaudeError(msg *interfaces.ErrorMessage) claud
 			} else if parsedMessage := strings.TrimSpace(gjson.Get(raw, "message").String()); parsedMessage != "" {
 				errMessage = parsedMessage
 			}
+			details = claudeErrorDetailsFromText(raw)
+		}
+		// A model cooldown may carry Codex's usage_limit_reached type, but
+		// Messages clients only understand Anthropic error types, so the
+		// refusal is reported as a rate limit with its reset hint.
+		var cooldown interface{ IsModelCooldown() bool }
+		if errors.As(msg.Error, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
+			errType = "rate_limit_error"
+			if resetSeconds := int64(gjson.Get(strings.TrimSpace(msg.Error.Error()), "error.reset_seconds").Int()); resetSeconds > 0 {
+				errMessage += " (reset after " + (time.Duration(resetSeconds) * time.Second).String() + ")"
+			}
 		}
 	}
 	return claudeErrorResponse{
@@ -562,6 +595,7 @@ func (h *ClaudeCodeAPIHandler) toClaudeError(msg *interfaces.ErrorMessage) claud
 		Error: claudeErrorDetail{
 			Type:    errType,
 			Message: errMessage,
+			Details: details,
 		},
 	}
 }

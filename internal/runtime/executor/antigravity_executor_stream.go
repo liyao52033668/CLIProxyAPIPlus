@@ -130,12 +130,18 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	// Payload rules stay final: replay restoration happens above, so
 	// configured overrides and filters always win over restored replay state.
 	requestPayload = helps.ApplyPayloadConfigWithRequest(e.cfg, baseModel, "antigravity", from.String(), "request", requestPayload, originalTranslated, requestedModel, requestPath, opts.Headers)
-	httpReq, errReq := e.buildRequest(ctx, auth, token, baseModel, requestPayload, true, opts.Alt, baseURL, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
+	httpReq, plainPayload, errReq := e.buildRequestWithPlainBody(ctx, auth, token, baseModel, requestPayload, true, opts.Alt, baseURL, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
 	if errReq != nil {
 		err = errReq
 		return nil, err
 	}
-	httpResp, errDo := httpClient.Do(httpReq)
+	refusalKey := helps.FingerprintAntigravityRequest(antigravityAuthID(auth), baseModel, requestPayload)
+	if remaining, strikes, blocked := helps.DefaultAntigravity429Guard.Check(refusalKey); blocked {
+		err = helps.BuildAntigravityRefusalReplayError(remaining, strikes)
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
+		return nil, err
+	}
+	httpResp, errDo := doAntigravityRequest(httpClient, httpReq, plainPayload)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		if errors.Is(errDo, context.Canceled) || errors.Is(errDo, context.DeadlineExceeded) {
@@ -164,6 +170,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			return nil, err
 		}
 		helps.AppendAPIResponseChunk(ctx, e.cfg, bodyBytes)
+		recordAntigravitySoft429Refusal(refusalKey, httpResp.StatusCode, httpResp.Header, bodyBytes)
 		if httpResp.StatusCode == http.StatusTooManyRequests {
 			decision := decideAntigravity429WithHeaders(httpResp.Header, bodyBytes)
 
@@ -294,6 +301,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if statusCode < http.StatusBadRequest || statusCode > 599 {
 					statusCode = http.StatusBadGateway
 				}
+				recordAntigravitySoft429Refusal(refusalKey, statusCode, nil, payload)
 				helps.RecordAPIResponseError(ctx, e.cfg, newAntigravityStatusErr(statusCode, payload))
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Err: newAntigravityStatusErr(statusCode, payload)}:

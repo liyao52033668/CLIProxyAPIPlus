@@ -797,6 +797,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
 	tried := make(map[string]struct{})
+	providerAttempts := m.newProviderAttemptCounter()
 	attempted := make(map[string]struct{})
 	var lastErr error
 	for {
@@ -832,6 +833,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		auth = preparedAuth
 
 		tried[auth.ID] = struct{}{}
+		if providerAttempts.record(auth) {
+			// The group reached its per-request cap: exclude its remaining
+			// credentials so a lower-priority provider is reached instead of
+			// burning the whole global allowance on one group.
+			m.excludeProviderGroupFromTried(providerAttempts, auth, tried)
+		}
 		execCtx := ctx
 		if rt := m.roundTripperFor(auth); rt != nil {
 			execCtx = context.WithValue(execCtx, roundTripperContextKey{}, rt)
@@ -899,6 +906,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
 	tried := make(map[string]struct{})
+	providerAttempts := m.newProviderAttemptCounter()
 	attempted := make(map[string]struct{})
 	var lastErr error
 	for {
@@ -934,6 +942,12 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		auth = preparedAuth
 
 		tried[auth.ID] = struct{}{}
+		if providerAttempts.record(auth) {
+			// The group reached its per-request cap: exclude its remaining
+			// credentials so a lower-priority provider is reached instead of
+			// burning the whole global allowance on one group.
+			m.excludeProviderGroupFromTried(providerAttempts, auth, tried)
+		}
 		execCtx := ctx
 		if rt := m.roundTripperFor(auth); rt != nil {
 			execCtx = context.WithValue(execCtx, roundTripperContextKey{}, rt)
@@ -1008,6 +1022,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
 	tried := make(map[string]struct{})
+	providerAttempts := m.newProviderAttemptCounter()
 	attempted := make(map[string]struct{})
 	var lastErr error
 	for {
@@ -1051,6 +1066,12 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		auth = preparedAuth
 
 		tried[auth.ID] = struct{}{}
+		if providerAttempts.record(auth) {
+			// The group reached its per-request cap: exclude its remaining
+			// credentials so a lower-priority provider is reached instead of
+			// burning the whole global allowance on one group.
+			m.excludeProviderGroupFromTried(providerAttempts, auth, tried)
+		}
 		execCtx := ctx
 		if rt := m.roundTripperFor(auth); rt != nil {
 			execCtx = context.WithValue(execCtx, roundTripperContextKey{}, rt)

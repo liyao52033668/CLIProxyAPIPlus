@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -26,8 +27,15 @@ import (
 )
 
 func (e *AntigravityExecutor) buildRequest(ctx context.Context, auth *cliproxyauth.Auth, token, modelName string, payload []byte, stream bool, alt, baseURL string, derivedSessionIDs ...string) (*http.Request, error) {
+	httpReq, _, errBuild := e.buildRequestWithPlainBody(ctx, auth, token, modelName, payload, stream, alt, baseURL, derivedSessionIDs...)
+	return httpReq, errBuild
+}
+
+// buildRequestWithPlainBody is buildRequest and additionally returns the exact
+// bytes to resend uncompressed if the upstream rejects a gzip body.
+func (e *AntigravityExecutor) buildRequestWithPlainBody(ctx context.Context, auth *cliproxyauth.Auth, token, modelName string, payload []byte, stream bool, alt, baseURL string, derivedSessionIDs ...string) (*http.Request, []byte, error) {
 	if token == "" {
-		return nil, statusErr{code: http.StatusUnauthorized, msg: "missing access token"}
+		return nil, nil, statusErr{code: http.StatusUnauthorized, msg: "missing access token"}
 	}
 
 	base := strings.TrimSuffix(baseURL, "/")
@@ -55,7 +63,7 @@ func (e *AntigravityExecutor) buildRequest(ctx context.Context, auth *cliproxyau
 
 	projectID, errProject := e.projectIDForRequest(ctx, auth, token)
 	if errProject != nil {
-		return nil, errProject
+		return nil, nil, errProject
 	}
 	payload = geminiToAntigravityForAuth(modelName, payload, projectID, antigravityAuthID(auth), derivedSessionIDs...)
 
@@ -118,9 +126,22 @@ func (e *AntigravityExecutor) buildRequest(ctx context.Context, auth *cliproxyau
 		}
 	}
 
+	// Keep the exact plain bytes so a rejected gzip body can be retried
+	// uncompressed without re-running schema sanitization.
+	plainPayload := payloadLog
+	if plainPayload == nil {
+		if raw, okPlain := bodyReader.(*bytes.Reader); okPlain {
+			plainPayload = make([]byte, raw.Len())
+			_, _ = raw.ReadAt(plainPayload, 0)
+		}
+	}
+	bodyReader, compressed := e.encodeAntigravityRequestBody(bodyReader)
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, requestURL.String(), bodyReader)
 	if errReq != nil {
-		return nil, errReq
+		return nil, nil, errReq
+	}
+	if compressed {
+		httpReq.Header.Set("Content-Encoding", "gzip")
 	}
 	// Deliberately no httpReq.Close: the native Antigravity client omits the
 	// Connection header and keeps its HTTP/1.1 connections alive, so forcing
@@ -156,7 +177,7 @@ func (e *AntigravityExecutor) buildRequest(ctx context.Context, auth *cliproxyau
 		AuthValue: authValue,
 	})
 
-	return httpReq, nil
+	return httpReq, plainPayload, nil
 }
 
 // sanitizeAntigravityRequestSchemas cleans with union-preserving (Gemini) tool semantics.
@@ -502,6 +523,91 @@ func recordAntigravityRiskSignal(auth *cliproxyauth.Auth, statusCode int, body [
 		return
 	}
 	helps.RecordAntigravityRiskSignal(auth.ID, class)
+}
+
+// recordAntigravitySoft429Refusal arms the content-level 429 guard when the
+// upstream refused the exact request content without a quota or rate-limit
+// reason. Repeated identical refusals are then answered locally with backoff
+// instead of hammering Antigravity, which is what escalates into account-level
+// enforcement.
+func recordAntigravitySoft429Refusal(refusalKey string, statusCode int, headers http.Header, body []byte) {
+	if refusalKey == "" || statusCode != http.StatusTooManyRequests {
+		return
+	}
+	decision := decideAntigravity429WithHeaders(headers, body)
+	if decision.kind == antigravity429DecisionSoftRetry {
+		helps.DefaultAntigravity429Guard.Remember(refusalKey, decision.retryAfter)
+	}
+}
+
+// encodeAntigravityRequestBody gzips the payload when compression is enabled and
+// the body reaches the configured threshold. The Antigravity endpoint accepts
+// identity/gzip only and rejects zstd with HTTP 415. Large agent payloads spend
+// most of their time-to-first-token on upload, so compression is worthwhile
+// above the threshold.
+func (e *AntigravityExecutor) encodeAntigravityRequestBody(body io.Reader) (io.Reader, bool) {
+	if e.cfg == nil || !e.cfg.Antigravity.UpstreamRequestCompression {
+		return body, false
+	}
+	raw, okRaw := body.(*bytes.Reader)
+	if !okRaw {
+		return body, false
+	}
+	size := raw.Len()
+	if size < e.cfg.Antigravity.RequestCompressionMinBytes() {
+		return body, false
+	}
+	payload := make([]byte, size)
+	if _, errRead := raw.ReadAt(payload, 0); errRead != nil {
+		return bytes.NewReader(payload), false
+	}
+	var buf bytes.Buffer
+	encoder, errNewWriter := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if errNewWriter != nil {
+		log.Errorf("antigravity executor: create request encoder error: %v", errNewWriter)
+		return bytes.NewReader(payload), false
+	}
+	if _, errWrite := encoder.Write(payload); errWrite != nil {
+		log.Errorf("antigravity executor: compress request body error: %v", errWrite)
+		return bytes.NewReader(payload), false
+	}
+	if errClose := encoder.Close(); errClose != nil {
+		log.Errorf("antigravity executor: close request encoder error: %v", errClose)
+		return bytes.NewReader(payload), false
+	}
+	if buf.Len() >= len(payload) {
+		return bytes.NewReader(payload), false
+	}
+	return bytes.NewReader(buf.Bytes()), true
+}
+
+// doAntigravityRequest sends req and retries once with the plain payload when the
+// upstream rejects a gzip-encoded body with 400 or 415.
+func doAntigravityRequest(httpClient *http.Client, req *http.Request, plainPayload []byte) (*http.Response, error) {
+	do := func(target *http.Request) (*http.Response, error) {
+		return httpClient.Do(target)
+	}
+	resp, errDo := do(req)
+	if errDo != nil {
+		return nil, errDo
+	}
+	if !strings.EqualFold(req.Header.Get("Content-Encoding"), "gzip") ||
+		(resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) ||
+		len(plainPayload) == 0 {
+		return resp, nil
+	}
+	if errClose := resp.Body.Close(); errClose != nil {
+		log.Errorf("antigravity executor: close rejected response body error: %v", errClose)
+	}
+	plainReq, errNewRequest := http.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), bytes.NewReader(plainPayload))
+	if errNewRequest != nil {
+		return nil, errNewRequest
+	}
+	plainReq.Header = req.Header.Clone()
+	plainReq.Header.Del("Content-Encoding")
+	plainReq.Header.Del("Content-Length")
+	plainReq.Host = req.Host
+	return do(plainReq)
 }
 
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {

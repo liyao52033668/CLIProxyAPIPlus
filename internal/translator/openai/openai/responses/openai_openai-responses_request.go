@@ -341,10 +341,13 @@ func ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 					toolMessage := []byte(`{"role":"tool","tool_call_id":"","content":""}`)
 					toolMessage, _ = sjson.SetBytes(toolMessage, "tool_call_id", callID)
 					delete(awaitingToolOutputs, callID)
+					var images []byte
 					if output := item.Get("output"); output.Exists() {
 						toolMessage = setFunctionCallOutputContent(toolMessage, output)
+						_, images = splitResponsesToolOutput(output)
 					}
 					out, _ = sjson.SetRawBytes(out, "messages.-1", toolMessage)
+					appendToolOutputImagesAsUser(images, appendRegularMessage)
 				}
 				if len(awaitingToolOutputs) == 0 && len(deferredMessages) > 0 {
 					flushDeferredMessages()
@@ -389,10 +392,13 @@ func ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 					toolMessage := []byte(`{"role":"tool","tool_call_id":"","content":""}`)
 					toolMessage, _ = sjson.SetBytes(toolMessage, "tool_call_id", callID)
 					delete(awaitingToolOutputs, callID)
+					var images []byte
 					if output := item.Get("output"); output.Exists() {
 						toolMessage = setCustomToolCallOutputContent(toolMessage, output)
+						_, images = splitResponsesToolOutput(output)
 					}
 					out, _ = sjson.SetRawBytes(out, "messages.-1", toolMessage)
+					appendToolOutputImagesAsUser(images, appendRegularMessage)
 				}
 				if len(awaitingToolOutputs) == 0 && len(deferredMessages) > 0 {
 					flushDeferredMessages()
@@ -522,54 +528,77 @@ func appendStandaloneResponsesToolOutputAsUser(output gjson.Result, setContent f
 }
 
 func setFunctionCallOutputContent(toolMessage []byte, output gjson.Result) []byte {
-	return setToolMessageTextContent(toolMessage, responsesToolOutputText(output))
+	text, _ := splitResponsesToolOutput(output)
+	return setToolMessageTextContent(toolMessage, text)
 }
 
-func setCustomToolCallOutputContent(toolMessage []byte, output gjson.Result) []byte {
+// splitResponsesToolOutput splits a Responses tool output into the text that
+// belongs on the tool message and the image parts that must travel on a
+// separate user message.
+//
+// A Chat Completions tool message may only carry text. Strictly implementing
+// upstreams reject image parts there outright ("image_url parts are supported
+// only in user messages"), so tool-result images are forwarded as a following
+// user turn instead.
+func splitResponsesToolOutput(output gjson.Result) (string, []byte) {
 	structured := output
 	if output.Type == gjson.String && gjson.Valid(output.String()) {
 		structured = gjson.Parse(output.String())
 	}
-
-	if structured.IsArray() {
-		content := []byte(`{"arr":[]}`)
-		hasImage := false
-		structured.ForEach(func(_, part gjson.Result) bool {
-			switch part.Get("type").String() {
-			case "input_text":
-				textPart := []byte(`{"type":"text","text":""}`)
-				textPart, _ = sjson.SetBytes(textPart, "text", part.Get("text").String())
-				content, _ = sjson.SetRawBytes(content, "arr.-1", textPart)
-			case "input_image":
-				imageURL := strings.TrimSpace(part.Get("image_url").String())
-				if imageURL == "" {
-					return true
-				}
-				detail := part.Get("detail").String()
-				if detail == "original" {
-					detail = "high"
-				}
-				imagePart := []byte(`{"type":"image_url","image_url":{"url":"","detail":""}}`)
-				imagePart, _ = sjson.SetBytes(imagePart, "image_url.url", imageURL)
-				if detail != "" {
-					imagePart, _ = sjson.SetBytes(imagePart, "image_url.detail", detail)
-				}
-				content, _ = sjson.SetRawBytes(content, "arr.-1", imagePart)
-				hasImage = true
-			}
-			return true
-		})
-		if hasImage {
-			return setRawToolMessageContent(toolMessage, gjson.GetBytes(content, "arr"))
-		}
+	if !structured.IsArray() {
+		return responsesToolOutputText(output), nil
 	}
 
-	return setToolMessageTextContent(toolMessage, responsesToolOutputText(output))
+	parts := []byte(`{"arr":[]}`)
+	hasImage := false
+	var textBuilder strings.Builder
+	structured.ForEach(func(_, part gjson.Result) bool {
+		switch part.Get("type").String() {
+		case "input_text":
+			textBuilder.WriteString(part.Get("text").String())
+		case "input_image":
+			imageURL := strings.TrimSpace(part.Get("image_url").String())
+			if imageURL == "" {
+				return true
+			}
+			detail := part.Get("detail").String()
+			if detail == "original" {
+				detail = "high"
+			}
+			imagePart := []byte(`{"type":"image_url","image_url":{"url":"","detail":""}}`)
+			imagePart, _ = sjson.SetBytes(imagePart, "image_url.url", imageURL)
+			if detail != "" {
+				imagePart, _ = sjson.SetBytes(imagePart, "image_url.detail", detail)
+			}
+			parts, _ = sjson.SetRawBytes(parts, "arr.-1", imagePart)
+			hasImage = true
+		default:
+			if text := part.Get("text"); text.Exists() {
+				textBuilder.WriteString(text.String())
+			}
+		}
+		return true
+	})
+	if !hasImage {
+		return responsesToolOutputText(output), nil
+	}
+	return textBuilder.String(), []byte(gjson.GetBytes(parts, "arr").Raw)
 }
 
-func setRawToolMessageContent(toolMessage []byte, content gjson.Result) []byte {
-	toolMessage, _ = sjson.SetRawBytes(toolMessage, "content", []byte(content.Raw))
-	return toolMessage
+// appendToolOutputImagesAsUser emits the image parts of a tool output as a user
+// message, the only role strictly implementing upstreams accept images on.
+func appendToolOutputImagesAsUser(images []byte, appendMessage func([]byte)) {
+	if len(images) == 0 {
+		return
+	}
+	userMessage := []byte(`{"role":"user","content":[]}`)
+	userMessage, _ = sjson.SetRawBytes(userMessage, "content", images)
+	appendMessage(userMessage)
+}
+
+func setCustomToolCallOutputContent(toolMessage []byte, output gjson.Result) []byte {
+	text, _ := splitResponsesToolOutput(output)
+	return setToolMessageTextContent(toolMessage, text)
 }
 
 func setToolMessageTextContent(toolMessage []byte, content string) []byte {

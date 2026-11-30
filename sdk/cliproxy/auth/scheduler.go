@@ -602,7 +602,8 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	}
 	if cooldownCount == total && !earliest.IsZero() {
 		resetIn := max(earliest.Sub(now), 0)
-		return newModelCooldownError(model, "", resetIn)
+		cause, signals := s.latestCooldownCause(providers, model, tried)
+		return newModelCooldownErrorForCandidates(model, "", resetIn, cause, signals)
 	}
 	if unauthorizedCount == total {
 		return newTerminalAuthUnavailableError(s.latestUnauthorizedErrorLocked(providers, model, tried))
@@ -630,6 +631,32 @@ func (s *authScheduler) latestUnauthorizedErrorLocked(providers []string, model 
 		}
 	}
 	return latestErr
+}
+
+// latestCooldownCause returns the most recent upstream error among cooled-down
+// candidates across the given provider shards.
+func (s *authScheduler) latestCooldownCause(providers []string, model string, tried map[string]struct{}) (error, map[string]string) {
+	predicate := triedPredicate(tried)
+	now := time.Now()
+	var latestErr error
+	var latestSignals map[string]string
+	for _, providerKey := range providers {
+		providerState := s.providers[providerKey]
+		if providerState == nil {
+			continue
+		}
+		shard := providerState.ensureModelLocked(canonicalModelKey(model), now)
+		if shard == nil {
+			continue
+		}
+		cause, signals := shard.latestCooldownCauseLocked(model, predicate)
+		if cause == nil || latestErr != nil {
+			continue
+		}
+		latestErr = cause
+		latestSignals = signals
+	}
+	return latestErr, latestSignals
 }
 
 // triedPredicate builds a filter that excludes auths already attempted for the current request.
@@ -1124,7 +1151,8 @@ func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicat
 			providerForError = ""
 		}
 		resetIn := max(earliest.Sub(now), 0)
-		return newModelCooldownError(model, providerForError, resetIn)
+		cause, signals := m.latestCooldownCauseLocked(model, predicate)
+		return newModelCooldownErrorForCandidates(model, providerForError, resetIn, cause, signals)
 	}
 	if unauthorizedCount == total {
 		return newTerminalAuthUnavailableError(m.latestUnauthorizedErrorLocked(predicate))
@@ -1162,6 +1190,72 @@ func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth
 		}
 	}
 	return total, cooldownCount, unauthorizedCount, earliest
+}
+
+// latestCooldownCauseLocked returns the most recent upstream error recorded on
+// a cooled-down candidate plus that candidate's observed Anthropic unified
+// rate-limit signals, so the aggregate cooldown error can describe what actually
+// caused it (e.g. a Codex usage_limit_reached refusal or a Claude usage limit).
+func (m *modelScheduler) latestCooldownCauseLocked(model string, predicate func(*scheduledAuth) bool) (error, map[string]string) {
+	if m == nil {
+		return nil, nil
+	}
+	var latest time.Time
+	var latestErr error
+	var latestSignals map[string]string
+	for _, entry := range m.entries {
+		if entry == nil || entry.auth == nil || entry.state != scheduledStateCooldown {
+			continue
+		}
+		if predicate != nil && !predicate(entry) {
+			continue
+		}
+		cause := cooldownCauseForAuth(entry.auth, model)
+		if cause == nil || (latestErr != nil && !cause.updatedAt.After(latest)) {
+			continue
+		}
+		latest = cause.updatedAt
+		latestErr = cause.err
+		latestSignals = entry.auth.Quota.Signals
+	}
+	return latestErr, latestSignals
+}
+
+// cooldownCauseError pairs a recorded upstream error with its timestamp.
+type cooldownCauseError struct {
+	err       error
+	updatedAt time.Time
+}
+
+// cooldownCauseForAuth returns the latest recorded upstream error for the
+// requested model, falling back to the credential-level error.
+func cooldownCauseForAuth(auth *Auth, model string) *cooldownCauseError {
+	if auth == nil {
+		return nil
+	}
+	var best *cooldownCauseError
+	if model != "" && len(auth.ModelStates) > 0 {
+		keys := []string{model}
+		if baseModel := canonicalModelKey(model); baseModel != "" && baseModel != model {
+			keys = append(keys, baseModel)
+		}
+		for _, key := range keys {
+			state, ok := auth.ModelStates[key]
+			if !ok || state == nil || state.LastError == nil {
+				continue
+			}
+			if best == nil || state.UpdatedAt.After(best.updatedAt) {
+				best = &cooldownCauseError{err: state.LastError, updatedAt: state.UpdatedAt}
+			}
+		}
+	}
+	if best != nil {
+		return best
+	}
+	if auth.LastError != nil {
+		return &cooldownCauseError{err: auth.LastError, updatedAt: auth.UpdatedAt}
+	}
+	return nil
 }
 
 // latestUnauthorizedErrorLocked returns the most recent LastError among

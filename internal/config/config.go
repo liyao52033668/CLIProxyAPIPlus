@@ -124,6 +124,12 @@ type Config struct {
 	// MaxRetryCredentials defines the maximum number of credentials to try for a failed request.
 	// Set to 0 or a negative value to keep trying all available credentials (legacy behavior).
 	MaxRetryCredentials int `yaml:"max-retry-credentials" json:"max-retry-credentials"`
+	// MaxRetryCredentialsPerProvider caps how many API-key credentials of one
+	// provider group a single request may attempt, so one provider with many
+	// cheap keys cannot consume the whole max-retry-credentials allowance before
+	// a lower-priority channel is reached. OAuth credentials are never capped.
+	// 0 (default) keeps the previous behaviour.
+	MaxRetryCredentialsPerProvider int `yaml:"max-retry-credentials-per-provider" json:"max-retry-credentials-per-provider"`
 	// MaxRetryInterval defines the maximum wait time in seconds before retrying a cooled-down credential.
 	MaxRetryInterval int `yaml:"max-retry-interval" json:"max-retry-interval"`
 
@@ -273,6 +279,15 @@ type ClaudeConfig struct {
 	// translation elsewhere, and per-credential search advertising in the Codex
 	// catalog. Default false keeps the translation that predates tool_search support.
 	ToolSearch bool `yaml:"tool-search" json:"tool-search"`
+	// StreamBootstrapBuffering holds back the stream events that carry no output
+	// yet (message_start, ping, an empty text or thinking block start) until the
+	// first generating event. Anthropic can answer a 200 stream with a
+	// rate_limit_error event right after message_start; while nothing has reached
+	// the client, that becomes the credential's 429 and the request fails over.
+	// The hold is bounded by a line and a byte budget, not by wall-clock time.
+	// Trade-off: the response headers wait for the first generating event.
+	// Default is false.
+	StreamBootstrapBuffering bool `yaml:"stream-bootstrap-buffering" json:"stream-bootstrap-buffering"`
 }
 
 // TLSHandshakeTimeout returns the configured upstream TLS establishment
@@ -313,6 +328,31 @@ type AntigravityConfig struct {
 	// platform per credential so N accounts no longer share one device fingerprint.
 	// Fixed values: "macos-arm64", "macos-x64", "windows-x64", "linux-x64".
 	FingerprintProfile string `yaml:"fingerprint-profile,omitempty" json:"fingerprint-profile,omitempty"`
+
+	// DefaultProjectID is the project to persist when Antigravity's loadCodeAssist
+	// returns no cloudaicompanionProject. The official client keeps working in that
+	// case under a fixed project, so accounts of that kind can be onboarded here by
+	// naming the same project. Empty (the default) keeps credential login failing
+	// when discovery returns no project, matching previous behaviour.
+	DefaultProjectID string `yaml:"default-project-id,omitempty" json:"default-project-id,omitempty"`
+
+	// UpstreamRequestCompression enables gzip request bodies for the Antigravity
+	// endpoint. Large agent payloads spend most of their time-to-first-token on
+	// uploading the body. The endpoint accepts identity/gzip only; zstd is
+	// rejected with HTTP 415.
+	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
+
+	// UpstreamRequestCompressionMinBytes is the body size above which compression
+	// applies. Zero or negative means 1024.
+	UpstreamRequestCompressionMinBytes int `yaml:"upstream-request-compression-min-bytes,omitempty" json:"upstream-request-compression-min-bytes,omitempty"`
+}
+
+// RequestCompressionMinBytes returns the minimum request size eligible for compression.
+func (c *AntigravityConfig) RequestCompressionMinBytes() int {
+	if c == nil || c.UpstreamRequestCompressionMinBytes <= 0 {
+		return 1024
+	}
+	return c.UpstreamRequestCompressionMinBytes
 }
 
 // AntigravityRateLimitConfig paces per-credential outbound requests.
@@ -1265,6 +1305,9 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 
 	if cfg.MaxRetryCredentials < 0 {
 		cfg.MaxRetryCredentials = 0
+	}
+	if cfg.MaxRetryCredentialsPerProvider < 0 {
+		cfg.MaxRetryCredentialsPerProvider = 0
 	}
 
 	// Sanitize Gemini API key configuration and migrate legacy entries.

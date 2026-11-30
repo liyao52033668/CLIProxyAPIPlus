@@ -284,6 +284,14 @@ ws-auth: true
 #                                 # "macos-x64", "windows-x64", "linux-x64". The release version and changelist stay
 #                                 # intact (they are release-level, shared across platforms). Override per credential
 #                                 # by adding "fingerprint_profile": "<value>" to that account's auth JSON file.
+#   default-project-id: ""        # optional: project persisted when loadCodeAssist returns no
+#                                 # cloudaicompanionProject (the official client keeps working under a fixed
+#                                 # project in that case); empty keeps login failing when discovery returns no
+#                                 # project.
+#   upstream-request-compression: false          # optional: gzip request bodies for large Antigravity
+#                                               # requests (the endpoint accepts identity/gzip only; zstd is
+#                                               # rejected with HTTP 415)
+#   upstream-request-compression-min-bytes: 1024  # bodies below this size are sent uncompressed (default: 1024)
 
 # Qoder provider behavior.
 # qoder:

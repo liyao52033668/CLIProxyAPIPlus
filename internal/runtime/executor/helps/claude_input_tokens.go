@@ -29,6 +29,26 @@ type ClaudeInputTokenState struct {
 	originalRequest []byte
 	codec           tokenizer.Codec
 	handled         bool
+	// warm is the background estimate started at construction. Tokenizing a
+	// 200-500 KB request inline takes 0.5-2s of CPU and delays the first token,
+	// so the count is computed off the forwarding path and only awaited when
+	// message_start actually needs it.
+	warm *claudeInputTokenEstimate
+}
+
+// claudeInputTokenEstimate is a lazily-computed input token count.
+type claudeInputTokenEstimate struct {
+	once  sync.Once
+	count int64
+	err   error
+	state *ClaudeInputTokenState
+}
+
+func (e *claudeInputTokenEstimate) value() (int64, error) {
+	e.once.Do(func() {
+		e.count, e.err = e.state.estimateSync()
+	})
+	return e.count, e.err
 }
 
 // NewClaudeInputTokenState creates request-scoped state for translated Claude input token usage.
@@ -36,12 +56,19 @@ func NewClaudeInputTokenState(sourceFormat, upstreamFormat, responseFormat sdktr
 	enabled := sourceFormat == sdktranslator.FormatClaude &&
 		upstreamFormat != sdktranslator.FormatClaude &&
 		responseFormat == sdktranslator.FormatClaude
-	return &ClaudeInputTokenState{
+	state := &ClaudeInputTokenState{
 		upstreamFormat:  upstreamFormat,
 		responseFormat:  responseFormat,
 		originalRequest: originalRequest,
 		handled:         !enabled,
 	}
+	if enabled {
+		state.warm = &claudeInputTokenEstimate{state: state}
+		// Start the estimate immediately so it runs while the upstream is still
+		// producing its handshake events.
+		go func() { _, _ = state.warm.value() }()
+	}
+	return state
 }
 
 // TranslateStreamWithClaudeInputTokens translates a stream chunk and estimates Claude message_start input usage once.
@@ -363,7 +390,16 @@ func (state *ClaudeInputTokenState) applyChunk(ctx context.Context, chunk []byte
 	return chunk, false
 }
 
+// estimate reuses the background result when one was started, so the
+// forwarding path never pays the tokenizer cost twice.
 func (state *ClaudeInputTokenState) estimate() (int64, error) {
+	if state.warm != nil {
+		return state.warm.value()
+	}
+	return state.estimateSync()
+}
+
+func (state *ClaudeInputTokenState) estimateSync() (int64, error) {
 	enc := state.codec
 	if enc == nil {
 		var err error

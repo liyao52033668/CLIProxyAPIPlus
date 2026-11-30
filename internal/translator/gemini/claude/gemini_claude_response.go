@@ -149,6 +149,24 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		p.HasContent = true
 	}
 
+	// appendDetachedSignature handles a signature-only part that trails visible
+	// output. Anthropic requires every thinking block to precede text and tool
+	// blocks, so a carrier block appended after them is a protocol violation:
+	// Claude Code derives its JSON result from the final block and would report
+	// an empty answer. A detached signature is therefore emitted only while no
+	// visible content exists yet; once text or a tool call has been emitted the
+	// signature is dropped, which is safe because the Gemini request path does
+	// not replay thought signatures upstream.
+	appendDetachedSignature := func(signature string) {
+		if signature == "" {
+			return
+		}
+		if (*param).(*Params).HasContent {
+			return
+		}
+		appendCarrierThinkingBlock(signature)
+	}
+
 	// Initialize the streaming session with a message_start event
 	// This is only sent for the very first response chunk
 	if !(*param).(*Params).HasFirstResponse {
@@ -195,7 +213,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 					appendSignatureDelta(partSig)
 					continue
 				}
-				appendCarrierThinkingBlock(partSig)
+				appendDetachedSignature(partSig)
 				continue
 			}
 
@@ -204,7 +222,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 					if (*param).(*Params).ResponseType == 2 {
 						appendSignatureDelta(partSig)
 					} else {
-						appendCarrierThinkingBlock(partSig)
+						appendDetachedSignature(partSig)
 					}
 					continue
 				}

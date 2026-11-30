@@ -70,14 +70,22 @@ func ScrubProxyAndFingerprintHeaders(req *http.Request) {
 
 	// --- Client identity headers ---
 	req.Header.Del("X-Title")
-	req.Header.Del("X-Stainless-Lang")
-	req.Header.Del("X-Stainless-Package-Version")
-	req.Header.Del("X-Stainless-Os")
-	req.Header.Del("X-Stainless-Arch")
-	req.Header.Del("X-Stainless-Runtime")
-	req.Header.Del("X-Stainless-Runtime-Version")
+	req.Header.Del("X-Fingerprint")
+	req.Header.Del("X-Goog-Safety-Level")
+	req.Header.Del("X-Client-Trace-Id")
 	req.Header.Del("Http-Referer")
 	req.Header.Del("Referer")
+
+	// Every X-Stainless-* header is a fingerprint of the originating SDK, and
+	// the SDK emits new suffixes over time, so the whole family is dropped
+	// instead of a fixed list that silently goes stale. Deleting the map key
+	// directly (rather than via Header.Del) also removes keys stored with
+	// non-canonical casing.
+	for k := range req.Header {
+		if strings.HasPrefix(strings.ToLower(k), "x-stainless-") {
+			delete(req.Header, k)
+		}
+	}
 
 	// --- Browser / Chromium fingerprint headers ---
 	// These are sent by Electron-based clients (e.g. CherryStudio) using the

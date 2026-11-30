@@ -376,7 +376,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	body = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURL(ctx, e.Identifier(), body, isCompat, targetModel, baseURL)
 
 	url := helps.JoinBaseURL(baseURL, "/responses")
-	httpReq, body, err := e.cacheHelper(ctx, from, url, req, body)
+	httpReq, body, err := e.cacheHelper(ctx, from, url, req, body, isCompat)
 	if err != nil {
 		return resp, err
 	}
@@ -507,7 +507,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	body = helps.NormalizeCodexToolSchemas(body)
 
 	url := helps.JoinBaseURL(baseURL, "/responses/compact")
-	httpReq, body, err := e.cacheHelper(ctx, from, url, req, body)
+	httpReq, body, err := e.cacheHelper(ctx, from, url, req, body, isCompat)
 	if err != nil {
 		return resp, err
 	}
@@ -594,7 +594,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	body = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURL(ctx, e.Identifier(), body, isCompat, targetModel, baseURL)
 
 	url := helps.JoinBaseURL(baseURL, "/responses")
-	httpReq, body, err := e.cacheHelper(ctx, from, url, req, body)
+	httpReq, body, err := e.cacheHelper(ctx, from, url, req, body, isCompat)
 	if err != nil {
 		return nil, err
 	}
@@ -1041,7 +1041,7 @@ func (e *CodexExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 	return auth, nil
 }
 
-func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, rawJSON []byte) (*http.Request, []byte, error) {
+func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, rawJSON []byte, isCompat bool) (*http.Request, []byte, error) {
 	var cache helps.CodexCache
 	if from == "claude" {
 		modelName := strings.TrimSpace(gjson.GetBytes(rawJSON, "model").String())
@@ -1081,7 +1081,7 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 	if cache.ID != "" {
 		rawJSON, _ = sjson.SetBytes(rawJSON, "prompt_cache_key", cache.ID)
 	}
-	rawJSON = helps.SanitizeCodexInputItemIDs(rawJSON)
+	rawJSON = helps.SanitizeCodexInputItemIDsWithCompat(rawJSON, isCompat)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawJSON))
 	if err != nil {
 		return nil, nil, err
@@ -2494,6 +2494,13 @@ func isCodexOverloadBootstrapFailure(body []byte) bool {
 	}
 }
 
+// codexUsageLimitMaxCooldown caps an upstream-reported quota reset. Codex
+// echoes resets_at/resets_in_seconds for whichever quota window the backend
+// chooses, and the multi-day secondary window can be reported while the
+// exhausted window is the short primary one. Trusting it unbounded parks a
+// healthy credential for days after the limit has already cleared.
+const codexUsageLimitMaxCooldown = 6 * time.Hour
+
 func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time.Duration {
 	if statusCode != http.StatusTooManyRequests || len(errorBody) == 0 {
 		return nil
@@ -2507,12 +2514,15 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 		if resetsAt := quota.Get("resets_at").Int(); resetsAt > 0 {
 			resetAtTime := time.Unix(resetsAt, 0)
 			if resetAtTime.After(now) {
-				retryAfter := resetAtTime.Sub(now)
+				retryAfter := min(resetAtTime.Sub(now), codexUsageLimitMaxCooldown)
 				return &retryAfter
 			}
 		}
 		if resetsInSeconds := quota.Get("resets_in_seconds").Int(); resetsInSeconds > 0 {
-			retryAfter := time.Duration(resetsInSeconds) * time.Second
+			retryAfter := codexUsageLimitMaxCooldown
+			if resetsInSeconds < int64(codexUsageLimitMaxCooldown/time.Second) {
+				retryAfter = time.Duration(resetsInSeconds) * time.Second
+			}
 			return &retryAfter
 		}
 	}

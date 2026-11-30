@@ -173,16 +173,22 @@ waitForCallback:
 		return nil, fmt.Errorf("antigravity: empty email returned from user info")
 	}
 
-	// Fetch project ID via loadCodeAssist.
+	// Fetch project ID via loadCodeAssist. Accounts without a Gemini Code Assist
+	// project fall back to the project the Antigravity client itself uses, so a
+	// missing cloudaicompanionProject no longer aborts the login flow.
 	projectID := ""
 	if accessToken != "" {
 		fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
-		if errProject != nil {
-			return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
-		} else {
-			projectID = fetchedProjectID
-			log.Infof("antigravity: obtained project ID %s", util.HideAPIKey(projectID))
+		defaultProjectID := ""
+		if cfg != nil {
+			defaultProjectID = cfg.Antigravity.DefaultProjectID
 		}
+		resolvedProjectID, errResolve := antigravity.ResolveProjectID(email, fetchedProjectID, errProject, defaultProjectID)
+		if errResolve != nil {
+			return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errResolve)
+		}
+		projectID = resolvedProjectID
+		log.Infof("antigravity: using project ID %s", util.HideAPIKey(projectID))
 	}
 	if strings.TrimSpace(projectID) == "" {
 		return nil, fmt.Errorf("antigravity: project ID discovery returned empty project")

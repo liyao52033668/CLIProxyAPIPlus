@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -56,17 +57,57 @@ type modelCooldownError struct {
 	model    string
 	resetIn  time.Duration
 	provider string
+	// cause is the upstream failure that put every candidate into cooldown. It
+	// is reported back so clients can recognise a quota refusal, and callers
+	// that only know the aggregate cooldown state may leave it nil.
+	cause error
+	// claudeSignals are the Anthropic unified rate-limit headers observed on the
+	// cooling candidates, forwarded so the pool 429 describes itself like the
+	// individual cooldown 429s that follow it.
+	claudeSignals map[string]string
 }
 
 func newModelCooldownError(model, provider string, resetIn time.Duration) *modelCooldownError {
+	return newModelCooldownErrorWithCause(model, provider, resetIn, nil)
+}
+
+func newModelCooldownErrorWithCause(model, provider string, resetIn time.Duration, cause error) *modelCooldownError {
+	return newModelCooldownErrorForCandidates(model, provider, resetIn, cause, nil)
+}
+
+func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Duration, cause error, claudeSignals map[string]string) *modelCooldownError {
 	if resetIn < 0 {
 		resetIn = 0
 	}
 	return &modelCooldownError{
-		model:    model,
-		provider: provider,
-		resetIn:  resetIn,
+		model:         model,
+		provider:      provider,
+		resetIn:       resetIn,
+		cause:         cause,
+		claudeSignals: maps.Clone(claudeSignals),
 	}
+}
+
+// IsModelCooldown marks this error as an aggregate cooldown so downstream
+// handlers can translate it per client protocol instead of echoing the body.
+func (e *modelCooldownError) IsModelCooldown() bool {
+	return e != nil
+}
+
+// Unwrap exposes the upstream cause for errors.As/Is chains.
+func (e *modelCooldownError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+// resetSeconds is the remaining cooldown, rounded up and never negative.
+func (e *modelCooldownError) resetSeconds() int64 {
+	if e == nil {
+		return 0
+	}
+	return max(int64(math.Ceil(e.resetIn.Seconds())), 0)
 }
 
 func (e *modelCooldownError) Error() string {
@@ -78,7 +119,7 @@ func (e *modelCooldownError) Error() string {
 	if e.provider != "" {
 		message = fmt.Sprintf("%s via provider %s", message, e.provider)
 	}
-	resetSeconds := max(int(math.Ceil(e.resetIn.Seconds())), 0)
+	resetSeconds := e.resetSeconds()
 	displayDuration := e.resetIn
 	if displayDuration > 0 && displayDuration < time.Second {
 		displayDuration = time.Second
@@ -95,6 +136,9 @@ func (e *modelCooldownError) Error() string {
 	if e.provider != "" {
 		errorBody["provider"] = e.provider
 	}
+	if limit, ok := e.codexUsageLimit(); ok {
+		limit.addBodyFields(errorBody)
+	}
 	payload := map[string]any{"error": errorBody}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -110,9 +154,40 @@ func (e *modelCooldownError) StatusCode() int {
 func (e *modelCooldownError) Headers() http.Header {
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/json")
-	resetSeconds := max(int(math.Ceil(e.resetIn.Seconds())), 0)
-	headers.Set("Retry-After", strconv.Itoa(resetSeconds))
+	resetSeconds := e.resetSeconds()
+	headers.Set("Retry-After", strconv.FormatInt(resetSeconds, 10))
+	e.appendClaudeUnifiedHeaders(headers)
 	return headers
+}
+
+// appendClaudeUnifiedHeaders describes a Claude pool cooldown the way Anthropic
+// does, so Claude Code reports a usage limit ("you've hit your limit, resets …")
+// instead of a generic "server is temporarily limiting requests". The cooldown
+// 429s that follow a pool exhaustion already carry these headers; without them
+// the very first 429 of an exhausted pool reads as a transient throttle.
+func (e *modelCooldownError) appendClaudeUnifiedHeaders(headers http.Header) {
+	if e == nil || headers == nil || e.resetIn <= 0 {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(e.provider), "claude") {
+		return
+	}
+	resetSeconds := e.resetSeconds()
+	if resetSeconds <= 0 {
+		return
+	}
+	// Upstream signals recorded on the cooling candidates describe the pool the
+	// cooldown actually came from, so they take precedence over a bare status.
+	for key, value := range e.claudeSignals {
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "anthropic-ratelimit-unified-") {
+			continue
+		}
+		if value = strings.TrimSpace(value); value != "" {
+			headers.Set(key, value)
+		}
+	}
+	headers.Set("Anthropic-Ratelimit-Unified-Status", "rejected")
+	headers.Set("Anthropic-Ratelimit-Unified-Reset", strconv.FormatInt(time.Now().Unix()+resetSeconds, 10))
 }
 
 func authPriority(auth *Auth) int {
@@ -247,7 +322,8 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time) ([]
 				providerForError = ""
 			}
 			resetIn := max(earliest.Sub(now), 0)
-			return nil, newModelCooldownError(model, providerForError, resetIn)
+			cause, _ := latestCooldownCandidateCauseAndSignals(auths, model)
+			return nil, newModelCooldownErrorWithCause(model, providerForError, resetIn, cause)
 		}
 		return nil, &Error{Code: "auth_unavailable", Message: "no auth available"}
 	}

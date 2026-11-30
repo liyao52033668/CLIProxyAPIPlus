@@ -316,3 +316,49 @@ func BenchmarkSanitizeCodexInputItemIDsLargeHistory(b *testing.B) {
 		benchmarkSanitizeCodexInputItemIDsOutput = SanitizeCodexInputItemIDs(body)
 	}
 }
+
+// TestSanitizeCodexInputItemIDsWithCompatKeepsUpstreamIDs covers compatibility
+// models: a compatible upstream issues its own opaque item IDs, and some exceed
+// the Codex limit, so rewriting them would replay a different history.
+func TestSanitizeCodexInputItemIDsWithCompatKeepsUpstreamIDs(t *testing.T) {
+	longID := "tco_" + strings.Repeat("x", 79)
+	longToolID := "ctc_" + strings.Repeat("y", 79)
+	body := []byte(`{"input":[` +
+		`{"type":"reasoning","id":"` + longID + `","encrypted_content":"enc"},` +
+		`{"type":"custom_tool_call","id":"` + longToolID + `","call_id":"call-1"}` +
+		`]}`)
+
+	compat := SanitizeCodexInputItemIDsWithCompat(body, true)
+	if got := gjson.GetBytes(compat, "input.0.id").String(); got != longID {
+		t.Fatalf("compat reasoning id = %q, want %q kept verbatim", got, longID)
+	}
+	if got := gjson.GetBytes(compat, "input.1.id").String(); got != longToolID {
+		t.Fatalf("compat tool id = %q, want %q kept verbatim", got, longToolID)
+	}
+	if n := len(gjson.GetBytes(compat, "input").Array()); n != 2 {
+		t.Fatalf("compat input length = %d, want 2 (encrypted reasoning must be kept)", n)
+	}
+
+	// Without compat the previous behavior is unchanged.
+	strict := SanitizeCodexInputItemIDsWithCompat(body, false)
+	if got := gjson.GetBytes(strict, "input.0.id").String(); got == longID {
+		t.Fatal("strict mode must still rewrite the overlong id")
+	}
+	for _, item := range gjson.GetBytes(strict, "input").Array() {
+		if id := item.Get("id").String(); len([]rune(id)) > codexInputItemIDLimit {
+			t.Fatalf("strict mode left an overlong id: %q", id)
+		}
+	}
+}
+
+// TestSanitizeCodexInputItemIDsWithCompatStillRewritesShortIDs keeps the compat
+// bypass narrowly scoped to overlong IDs.
+func TestSanitizeCodexInputItemIDsWithCompatStillRewritesShortIDs(t *testing.T) {
+	body := []byte(`{"input":[{"type":"message","id":"item_74ec40c883248ebb4885ec84","role":"user"}]}`)
+
+	got := SanitizeCodexInputItemIDsWithCompat(body, true)
+	id := gjson.GetBytes(got, "input.0.id").String()
+	if strings.HasPrefix(id, "item_") {
+		t.Fatalf("short message id = %q, want it normalized like before", id)
+	}
+}
