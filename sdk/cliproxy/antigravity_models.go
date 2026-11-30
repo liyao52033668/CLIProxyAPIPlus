@@ -12,7 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
+	helpsd "github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -183,6 +185,8 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	probeCtx, cancel = context.WithTimeout(probeCtx, antigravityCapabilityProbeTimeout)
 	defer cancel()
 
+	userAgent := s.antigravityModelProbeUserAgent(auth)
+
 	client := &http.Client{
 		Timeout: antigravityCapabilityProbeTimeout,
 	}
@@ -191,7 +195,7 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	}
 
 	if len(baseURLs) == 1 {
-		return s.fetchAntigravityModelHintsFromURL(probeCtx, client, baseURLs[0], accessToken)
+		return s.fetchAntigravityModelHintsFromURL(probeCtx, client, baseURLs[0], accessToken, userAgent)
 	}
 
 	type probeResult struct {
@@ -201,7 +205,7 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	ch := make(chan probeResult, len(baseURLs))
 	for _, baseURL := range baseURLs {
 		go func(url string) {
-			h, status := s.fetchAntigravityModelHintsFromURL(probeCtx, client, url, accessToken)
+			h, status := s.fetchAntigravityModelHintsFromURL(probeCtx, client, url, accessToken, userAgent)
 			ch <- probeResult{hints: h, status: status}
 		}(baseURL)
 	}
@@ -233,7 +237,47 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	return antigravityModelCapabilityHints{}, overallStatus
 }
 
-func (s *Service) fetchAntigravityModelHintsFromURL(ctx context.Context, client *http.Client, baseURL string, accessToken string) (antigravityModelCapabilityHints, antigravityProbeStatus) {
+// antigravityModelProbeUserAgent resolves the User-Agent for the network probe.
+// An explicit per-credential "user_agent" wins; otherwise the credential's
+// fingerprint profile is applied (seeded by the same credential ID as the
+// generation path) so model-discovery probes never present a second device
+// platform for the credential, which would undo the per-account correlation
+// countermeasure.
+func (s *Service) antigravityModelProbeUserAgent(auth *coreauth.Auth) string {
+	if auth != nil {
+		if auth.Attributes != nil {
+			if raw := strings.TrimSpace(auth.Attributes["user_agent"]); raw != "" {
+				return misc.AntigravityRequestUserAgent(raw)
+			}
+		}
+		if auth.Metadata != nil {
+			if raw, ok := auth.Metadata["user_agent"].(string); ok && strings.TrimSpace(raw) != "" {
+				return misc.AntigravityRequestUserAgent(strings.TrimSpace(raw))
+			}
+		}
+	}
+
+	var cfg *internalconfig.Config
+	if s != nil {
+		s.cfgMu.RLock()
+		cfg = s.cfg
+		s.cfgMu.RUnlock()
+	}
+	global := ""
+	if cfg != nil {
+		global = cfg.Antigravity.FingerprintProfile
+	}
+	seed := ""
+	if auth != nil {
+		seed = auth.ID
+	}
+	if platform := internalconfig.ResolveAntigravityCredentialFingerprintPlatform(helpsd.CredentialFingerprintProfileRaw(auth), global, seed); platform != "" {
+		return misc.AntigravityRequestUserAgent(misc.AntigravityUserAgentForPlatform(platform))
+	}
+	return misc.AntigravityRequestUserAgent("")
+}
+
+func (s *Service) fetchAntigravityModelHintsFromURL(ctx context.Context, client *http.Client, baseURL string, accessToken string, userAgent string) (antigravityModelCapabilityHints, antigravityProbeStatus) {
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+antigravityModelsPath, strings.NewReader(`{}`))
 	if errReq != nil {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
@@ -241,7 +285,7 @@ func (s *Service) fetchAntigravityModelHintsFromURL(ctx context.Context, client 
 	req.Close = true
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("User-Agent", misc.AntigravityUserAgent())
+	req.Header.Set("User-Agent", userAgent)
 
 	resp, errDo := client.Do(req)
 	if errDo != nil {

@@ -44,6 +44,11 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	if helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
 		return e.executeCompactionStream(ctx, auth, req, opts)
 	}
+	// Pace only an actual outbound attempt (see Execute): after compaction
+	// delegation and local payload expansion.
+	if err = e.acquireAntigravityPace(ctx, auth); err != nil {
+		return nil, err
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	ctx = context.WithValue(ctx, "alt", "")
@@ -185,6 +190,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			// Report the upstream failure rather than the cleanup failure.
 			logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
 		}
+		recordAntigravityRiskSignal(auth, httpResp.StatusCode, bodyBytes, "")
 		err = newAntigravityStatusErrWithHeaders(httpResp.StatusCode, httpResp.Header, bodyBytes)
 		return nil, err
 	}
@@ -210,6 +216,12 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		var terminalDelivered bool
 		zeroOutputGuard := helps.NewGeminiZeroOutputStreamGuard(true, responseFormat)
 		failZeroOutput := func(finishReason string) {
+			// A content-filter finishReason is a property of the request content,
+			// not the account: record it for observability but never cool or
+			// disable the credential (unlike quota/TOS/suspension).
+			if auth != nil && helps.IsAntigravityContentFilterFinishReason(finishReason) {
+				helps.RecordAntigravityRiskSignal(auth.ID, helps.AntigravityRiskContentFilter)
+			}
 			zeroErr := newAntigravityZeroOutputStatusErr(helps.GeminiZeroOutputErrorMessage(responseFormat, finishReason))
 			helps.RecordAPIResponseError(ctx, e.cfg, zeroErr)
 			reporter.PublishFailure(ctx, zeroErr)
@@ -323,7 +335,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				}
 			}
 
-			payload = e.resolveWebSearchGroundingURLs(ctx, auth, from, originalPayload, translated, payload)
+			payload = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, token, from, originalPayload, translated, payload)
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, opts.OriginalRequest, translated, bytes.Clone(payload), &param, claudeInputTokens)
 			var isTerminalChunk bool
 			if finishReason := gjson.GetBytes(payload, "candidates.0.finishReason"); finishReason.Exists() && strings.TrimSpace(finishReason.String()) != "" {

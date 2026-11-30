@@ -377,6 +377,12 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.tosViolation = true
 			err.credentialScoped = true
 			log.Warnf("antigravity executor: credential suspended for TOS_VIOLATION (appeal: %s %s)", violation.AppealURL, violation.AppealURLText)
+		} else if suspension := helps.ParseAntigravitySuspension(body); suspension != nil {
+			// Account/service suspension: terminal for this credential. Rotate away
+			// (credentialScoped) instead of hammering it; distinct from TOS so it
+			// does not arm the pool-wide TOS pause.
+			err.credentialScoped = true
+			log.Warnf("antigravity executor: account suspension detected (reason=%s enforcement_id=%s); rotating away from credential", suspension.Reason, suspension.EnforcementID)
 		}
 	}
 	return err
@@ -478,7 +484,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalance(ctx context.Contex
 		return
 	}
 
-	userAgent := resolveLoadCodeAssistUserAgent(auth)
+	userAgent := resolveLoadCodeAssistUserAgent(e.cfg, auth)
 	loadReqBody, errMarshal := json.Marshal(map[string]any{
 		"metadata": map[string]string{
 			"ideType": "ANTIGRAVITY",

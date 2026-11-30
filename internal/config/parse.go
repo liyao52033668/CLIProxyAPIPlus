@@ -39,6 +39,9 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	if errValidate := validateTrustedProxies(cfg.TrustedProxies); errValidate != nil {
 		return nil, errValidate
 	}
+	if errValidateProfile := ValidateAntigravityFingerprintProfile(cfg.Antigravity.FingerprintProfile); errValidateProfile != nil {
+		return nil, errValidateProfile
+	}
 
 	// Hash remote management key if plaintext is detected (nested), but do NOT persist.
 	if cfg.RemoteManagement.SecretKey != "" && !looksLikeBcrypt(cfg.RemoteManagement.SecretKey) {
@@ -90,6 +93,7 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	cfg.SanitizeOAuthModelAlias()
 	cfg.SanitizeOAuthSettings()
 	cfg.IgnoredAuthJSONPaths = authfiles.NormalizeAuxiliaryJSONPaths(cfg.IgnoredAuthJSONPaths)
+	cfg.SanitizeAntigravity()
 	cfg.SanitizePayloadRules()
 
 	return &cfg, nil

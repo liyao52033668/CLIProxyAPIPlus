@@ -642,6 +642,9 @@ func (s *Service) rebindExecutors() {
 		return
 	}
 	auths := s.coreManager.List()
+	// Re-run proxy hygiene on every config/auth reload, so a credential that
+	// loses its proxy or a changed global proxy is surfaced without a restart.
+	warnAntigravityProxyHygiene(auths, s.configProxyURL())
 	reboundCodex := false
 	for _, auth := range auths {
 		if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
@@ -652,6 +655,19 @@ func (s *Service) rebindExecutors() {
 		}
 		s.ensureExecutorsForAuthWithMode(auth, true)
 	}
+}
+
+// configProxyURL returns the current global proxy-url under the config lock.
+func (s *Service) configProxyURL() string {
+	if s == nil {
+		return ""
+	}
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.cfg == nil {
+		return ""
+	}
+	return s.cfg.ProxyURL
 }
 
 func (s *Service) syncCodexConfig() error {
@@ -1175,6 +1191,12 @@ func (s *Service) Run(ctx context.Context) error {
 
 	if s.hooks.OnBeforeStart != nil {
 		s.hooks.OnBeforeStart(s.cfg)
+	}
+
+	// Surface Antigravity egress hygiene once at startup (and again on every
+	// config/auth reload) so bare or shared egress IPs are visible to the operator.
+	if s.coreManager != nil {
+		warnAntigravityProxyHygiene(s.coreManager.List(), s.configProxyURL())
 	}
 
 	// Register callback for startup and periodic model catalog refresh.

@@ -152,6 +152,9 @@ type Config struct {
 	// CodeBuddyAI configures provider-wide CodeBuddy AI (www.codebuddy.ai) request behavior.
 	CodeBuddyAI CodeBuddyAIConfig `yaml:"codebuddy-ai" json:"codebuddy-ai"`
 
+	// Qoder configures provider-wide Qoder request behavior.
+	Qoder QoderConfig `yaml:"qoder" json:"qoder"`
+
 	// GeminiKey defines Gemini API key configurations with optional routing overrides.
 	GeminiKey []GeminiKey `yaml:"gemini-api-key" json:"gemini-api-key"`
 
@@ -297,6 +300,27 @@ type AntigravityConfig struct {
 
 	// ConnectionPool configures upstream HTTP connection pooling behavior for Antigravity.
 	ConnectionPool AntigravityConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+
+	// RateLimit paces outbound requests per Antigravity credential to reduce the
+	// chance of tripping PerUserQuota / behavioral risk control. Zero (default)
+	// disables pacing.
+	RateLimit AntigravityRateLimitConfig `yaml:"rate-limit,omitempty" json:"rate-limit,omitempty"`
+
+	// FingerprintProfile is the provider-wide default device fingerprint profile
+	// applied to every Antigravity credential that does not set its own
+	// "fingerprint_profile" attribute. Empty keeps the built-in darwin/arm64
+	// platform for all credentials. "per-account" derives a stable-but-distinct
+	// platform per credential so N accounts no longer share one device fingerprint.
+	// Fixed values: "macos-arm64", "macos-x64", "windows-x64", "linux-x64".
+	FingerprintProfile string `yaml:"fingerprint-profile,omitempty" json:"fingerprint-profile,omitempty"`
+}
+
+// AntigravityRateLimitConfig paces per-credential outbound requests.
+type AntigravityRateLimitConfig struct {
+	// RPM is the maximum sustained requests per minute per Antigravity credential.
+	// Zero or negative disables pacing. Requests above the rate block (honoring
+	// context cancellation) until a token is available rather than erroring.
+	RPM int `yaml:"rpm,omitempty" json:"rpm,omitempty"`
 }
 
 // DevinConfig configures provider-wide Devin request behavior.
@@ -314,6 +338,26 @@ type CodeBuddyAIConfig struct {
 	// SensitiveWords is a list of words to obfuscate with zero-width characters in system prompts and messages.
 	// These are merged with the built-in default list (codeBuddyAIDefaultSensitiveWords in the executor).
 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`
+}
+
+// QoderConfig configures provider-wide Qoder request behavior.
+type QoderConfig struct {
+	// IdentityGuard neutralizes the third-party agent identity sentences that
+	// Qoder's upstream gateway hard-rejects with an embedded 10605 queue
+	// envelope (see helps.NeutralizeQoderIdentityMessages). Only the matched
+	// punctuation is padded with one space, so ordinary requests stay
+	// byte-identical. Defaults to true when unset.
+	IdentityGuard *bool `yaml:"identity-guard,omitempty" json:"identity-guard,omitempty"`
+}
+
+// IdentityGuardEnabled reports whether outbound identity sentences should be
+// neutralized. Unset defaults to true because the upstream gate rejects the
+// request outright; opt out with an explicit false.
+func (c QoderConfig) IdentityGuardEnabled() bool {
+	if c.IdentityGuard == nil {
+		return true
+	}
+	return *c.IdentityGuard
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
@@ -1160,6 +1204,9 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	if errValidate := validateTrustedProxies(cfg.TrustedProxies); errValidate != nil {
 		return nil, errValidate
 	}
+	if errValidate := ValidateAntigravityFingerprintProfile(cfg.Antigravity.FingerprintProfile); errValidate != nil {
+		return nil, errValidate
+	}
 
 	// NOTE: Startup legacy key migration is intentionally disabled.
 	// Reason: avoid mutating config.yaml during server startup.
@@ -1257,6 +1304,9 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	cfg.SanitizeOAuthSettings()
 
 	cfg.IgnoredAuthJSONPaths = authfiles.NormalizeAuxiliaryJSONPaths(cfg.IgnoredAuthJSONPaths)
+
+	// Normalize Antigravity-specific settings.
+	cfg.SanitizeAntigravity()
 
 	// Validate raw payload rules and drop invalid entries.
 	cfg.SanitizePayloadRules()

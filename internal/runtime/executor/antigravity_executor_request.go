@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
@@ -127,7 +128,7 @@ func (e *AntigravityExecutor) buildRequest(ctx context.Context, auth *cliproxyau
 	// shared connection pool by discarding every established TCP + TLS session.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
+	httpReq.Header.Set("User-Agent", resolveUserAgent(e.cfg, auth))
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
@@ -453,12 +454,54 @@ func resolveHost(base string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
 }
 
-func resolveUserAgent(auth *cliproxyauth.Auth) string {
-	return misc.AntigravityRequestUserAgent(antigravityConfiguredUserAgent(auth))
+func resolveUserAgent(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	if raw := antigravityConfiguredUserAgent(auth); raw != "" {
+		return misc.AntigravityRequestUserAgent(raw)
+	}
+	if platform := helps.AntigravityFingerprintPlatform(cfg, auth); platform != "" {
+		return misc.AntigravityRequestUserAgent(misc.AntigravityUserAgentForPlatform(platform))
+	}
+	return misc.AntigravityRequestUserAgent("")
 }
 
-func resolveLoadCodeAssistUserAgent(auth *cliproxyauth.Auth) string {
-	return misc.AntigravityLoadCodeAssistUserAgent(antigravityConfiguredUserAgent(auth))
+func resolveLoadCodeAssistUserAgent(cfg *config.Config, auth *cliproxyauth.Auth) string {
+	if raw := antigravityConfiguredUserAgent(auth); raw != "" {
+		return misc.AntigravityLoadCodeAssistUserAgent(raw)
+	}
+	if platform := helps.AntigravityFingerprintPlatform(cfg, auth); platform != "" {
+		return misc.AntigravityLoadCodeAssistUserAgent(misc.AntigravityUserAgentForPlatform(platform))
+	}
+	return misc.AntigravityLoadCodeAssistUserAgent("")
+}
+
+// acquireAntigravityPace blocks until this credential's configured rate budget
+// allows one more upstream request, delegating the limiter state to helps. It is
+// a no-op when pacing is disabled. Callers invoke it only at an actual outbound
+// attempt so a single upstream request consumes exactly one token.
+func (e *AntigravityExecutor) acquireAntigravityPace(ctx context.Context, auth *cliproxyauth.Auth) error {
+	rpm := 0
+	if e != nil && e.cfg != nil {
+		rpm = e.cfg.Antigravity.RateLimit.RPM
+	}
+	authID := ""
+	if auth != nil {
+		authID = auth.ID
+	}
+	return helps.AcquireAntigravityPace(ctx, authID, rpm)
+}
+
+// recordAntigravityRiskSignal classifies an upstream error response and records
+// the per-credential risk counter. Content-filter signals are recorded but never
+// cool or disable the credential (they describe the request, not the account).
+func recordAntigravityRiskSignal(auth *cliproxyauth.Auth, statusCode int, body []byte, finishReason string) {
+	if auth == nil {
+		return
+	}
+	class := helps.ClassifyAntigravityRiskSignal(statusCode, body, finishReason)
+	if class == helps.AntigravityRiskNone {
+		return
+	}
+	helps.RecordAntigravityRiskSignal(auth.ID, class)
 }
 
 func antigravityConfiguredUserAgent(auth *cliproxyauth.Auth) string {
