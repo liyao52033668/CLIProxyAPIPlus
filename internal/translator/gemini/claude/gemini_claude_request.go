@@ -242,7 +242,10 @@ func convertClaudeRequestToGemini(modelName string, inputRawJSON []byte, _ bool,
 				}
 			}
 		}
-		out = translatorcommon.SetRawArrayItems(out, "contents", translatorcommon.MergeAdjacentGeminiContents(contentItems))
+		// Merge split user turns first, then realign parallel functionResponse
+		// parts to the preceding functionCall order.
+		contentItems = translatorcommon.AlignGeminiFunctionResponses(translatorcommon.MergeAdjacentGeminiContents(contentItems))
+		out = translatorcommon.SetRawArrayItems(out, "contents", contentItems)
 	}
 
 	// tools

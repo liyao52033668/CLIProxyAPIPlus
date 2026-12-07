@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -297,12 +298,30 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(nil, 1_048_576) // 1MB
 		var param any
+		// terminalDelivered records that upstream sent a real completion signal.
+		// A clean EOF without one means the stream was truncated mid-turn, so a
+		// synthesized [DONE] would report success for a partial answer.
+		var terminalDelivered bool
+		var upstreamFailure error
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			// Once an upstream failure is detected, stop forwarding data
+			// chunks. Remaining lines are consumed so the body is drained,
+			// but no further translation or dispatch happens.
+			if upstreamFailure != nil {
+				continue
+			}
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 			reporter.ObserveResponseModel(line)
 			if detail, ok := helps.ParseOpenAIStreamUsage(line); ok {
 				reporter.Publish(ctx, detail)
+			}
+			if kimiStreamLineTerminal(line) {
+				terminalDelivered = true
+			}
+			if errUpstream := kimiStreamLineFailure(line); errUpstream != nil {
+				upstreamFailure = errUpstream
+				continue
 			}
 			chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(line), &param)
 			for i := range chunks {
@@ -325,6 +344,26 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 		if ctx.Err() != nil {
 			return
 		}
+		if upstreamFailure != nil {
+			errFailure := statusErr{code: http.StatusBadGateway, msg: upstreamFailure.Error()}
+			helps.RecordAPIResponseError(ctx, e.cfg, errFailure)
+			reporter.PublishFailure(ctx, errFailure)
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: errFailure}:
+			case <-ctx.Done():
+			}
+			return
+		}
+		if !terminalDelivered {
+			errTruncated := statusErr{code: http.StatusBadGateway, msg: fmt.Sprintf("upstream stream ended without a terminal event: %v", io.ErrUnexpectedEOF)}
+			helps.RecordAPIResponseError(ctx, e.cfg, errTruncated)
+			reporter.PublishFailure(ctx, errTruncated)
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: errTruncated}:
+			case <-ctx.Done():
+			}
+			return
+		}
 		doneChunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, []byte("[DONE]"), &param)
 		for i := range doneChunks {
 			select {
@@ -336,6 +375,75 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 		reporter.EnsurePublished(ctx)
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+}
+
+// kimiStreamLineTerminal reports whether an SSE line carries a terminal
+// completion signal for either the OpenAI chat or Responses wire shape.
+func kimiStreamLineTerminal(line []byte) bool {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if bytes.Equal(trimmed, []byte("data: [DONE]")) || bytes.Equal(trimmed, []byte("data:[DONE]")) {
+		return true
+	}
+	data := kimiStreamLineData(trimmed)
+	if len(data) == 0 {
+		return false
+	}
+	switch strings.TrimSpace(gjson.GetBytes(data, "type").String()) {
+	case "response.completed", "response.incomplete", "response.done":
+		return true
+	}
+	// An OpenAI chat completion ends with a non-empty finish_reason on any choice.
+	for _, choice := range gjson.GetBytes(data, "choices").Array() {
+		if strings.TrimSpace(choice.Get("finish_reason").String()) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// kimiStreamLineFailure returns the upstream error carried by an SSE line.
+// It covers both explicit error payloads and Responses-style failure events.
+func kimiStreamLineFailure(line []byte) error {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	eventName := ""
+	if bytes.HasPrefix(trimmed, []byte("event:")) {
+		eventName = strings.TrimSpace(string(trimmed[len("event:"):]))
+	}
+	data := kimiStreamLineData(trimmed)
+	if len(data) == 0 {
+		if eventName == "error" || eventName == "response.failed" {
+			return fmt.Errorf("upstream sent %s without a data payload", eventName)
+		}
+		return nil
+	}
+	switch dataType := strings.TrimSpace(gjson.GetBytes(data, "type").String()); dataType {
+	case "error", "response.failed":
+		if msg := strings.TrimSpace(gjson.GetBytes(data, "error.message").String()); msg != "" {
+			return fmt.Errorf("%s: %s", dataType, msg)
+		}
+		if msg := strings.TrimSpace(gjson.GetBytes(data, "message").String()); msg != "" {
+			return fmt.Errorf("%s: %s", dataType, msg)
+		}
+		return fmt.Errorf("upstream sent %s", dataType)
+	}
+	if eventName == "error" || eventName == "response.failed" {
+		return fmt.Errorf("upstream sent %s", eventName)
+	}
+	return nil
+}
+
+// kimiStreamLineData returns the JSON payload of a "data:" SSE line.
+func kimiStreamLineData(trimmed []byte) []byte {
+	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+		return nil
+	}
+	return bytes.TrimSpace(trimmed[len("data:"):])
 }
 
 // CountTokens estimates token count for Kimi requests.

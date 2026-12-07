@@ -4,6 +4,7 @@ package watcher
 
 import (
 	"context"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -32,39 +33,44 @@ type authDirProvider interface {
 
 // Watcher manages file watching for configuration and authentication files
 type Watcher struct {
-	configPath         string
-	authDir            string
-	watchMu            sync.Mutex
-	started            bool
-	watchedAuthDir     string
-	config             *config.Config
-	clientsMutex       sync.RWMutex
-	configReloadMu     sync.Mutex
-	configReloadTimer  *time.Timer
-	serverUpdateMu     sync.Mutex
-	serverUpdateTimer  *time.Timer
-	serverUpdateLast   time.Time
-	serverUpdatePend   bool
-	stopped            atomic.Bool
-	reloadCallback     func(*config.Config)
-	watcher            *fsnotify.Watcher
-	lastAuthHashes     map[string]string
-	lastAuthContents   map[string]*coreauth.Auth
-	fileAuthsByPath    map[string]map[string]*coreauth.Auth
-	invalidAuthsByPath map[string]InvalidAuthEntry
-	lastRemoveTimes    map[string]time.Time
-	lastConfigHash     string
-	authQueue          chan<- AuthUpdate
-	currentAuths       map[string]*coreauth.Auth
-	authRevisions      map[string]uint64 // Includes deletion tombstones; guarded by clientsMutex.
-	fileObservations   map[string]uint64 // Tracks file events even when content is unchanged.
-	activeAuthScans    int               // Guarded by clientsMutex.
-	runtimeAuths       map[string]*coreauth.Auth
-	dispatchMu         sync.Mutex
-	dispatchCond       *sync.Cond
-	pendingUpdates     map[string]AuthUpdate
-	pendingOrder       []string
-	dispatchCancel     context.CancelFunc
+	configPath             string
+	authDir                string
+	watchMu                sync.Mutex
+	started                bool
+	watchedAuthDir         string
+	watchedConfigFile      string
+	watchedConfigTarget    string
+	watchedConfigIsSymlink bool
+	watchedConfigInfo      os.FileInfo
+	watchedConfigDir       string
+	config                 *config.Config
+	clientsMutex           sync.RWMutex
+	configReloadMu         sync.Mutex
+	configReloadTimer      *time.Timer
+	serverUpdateMu         sync.Mutex
+	serverUpdateTimer      *time.Timer
+	serverUpdateLast       time.Time
+	serverUpdatePend       bool
+	stopped                atomic.Bool
+	reloadCallback         func(*config.Config)
+	watcher                *fsnotify.Watcher
+	lastAuthHashes         map[string]string
+	lastAuthContents       map[string]*coreauth.Auth
+	fileAuthsByPath        map[string]map[string]*coreauth.Auth
+	invalidAuthsByPath     map[string]InvalidAuthEntry
+	lastRemoveTimes        map[string]time.Time
+	lastConfigHash         string
+	authQueue              chan<- AuthUpdate
+	currentAuths           map[string]*coreauth.Auth
+	authRevisions          map[string]uint64 // Includes deletion tombstones; guarded by clientsMutex.
+	fileObservations       map[string]uint64 // Tracks file events even when content is unchanged.
+	activeAuthScans        int               // Guarded by clientsMutex.
+	runtimeAuths           map[string]*coreauth.Auth
+	dispatchMu             sync.Mutex
+	dispatchCond           *sync.Cond
+	pendingUpdates         map[string]AuthUpdate
+	pendingOrder           []string
+	dispatchCancel         context.CancelFunc
 	storePersister
 	mirroredAuthDir string
 	oldConfigYaml   []byte
@@ -206,8 +212,13 @@ func (w *Watcher) syncAuthDirWatch() {
 		return
 	}
 	if w.watchedAuthDir != "" {
-		if errRemove := w.watcher.Remove(w.watchedAuthDir); errRemove != nil {
-			log.Debugf("failed to unwatch previous auth directory %s: %v", w.watchedAuthDir, errRemove)
+		// Keep the config directory watch alive when it is the old auth
+		// directory; otherwise switching auth-dir would silently drop the
+		// atomic-rename protection for config.yaml.
+		if !w.sameNormalizedAuthPath(w.watchedAuthDir, w.watchedConfigDir) {
+			if errRemove := w.watcher.Remove(w.watchedAuthDir); errRemove != nil {
+				log.Debugf("failed to unwatch previous auth directory %s: %v", w.watchedAuthDir, errRemove)
+			}
 		}
 	}
 	if errAdd := w.watcher.Add(authDir); errAdd != nil {
@@ -215,6 +226,9 @@ func (w *Watcher) syncAuthDirWatch() {
 		return
 	}
 	w.watchedAuthDir = authDir
+	if w.watchedConfigDir != "" && w.sameNormalizedAuthPath(w.watchedConfigDir, authDir) {
+		w.watchedConfigDir = authDir
+	}
 	log.Infof("auth directory watch updated: %s", authDir)
 }
 

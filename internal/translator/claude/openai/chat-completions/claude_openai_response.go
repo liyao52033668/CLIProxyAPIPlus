@@ -44,11 +44,15 @@ type claudeUsageTokens struct {
 }
 
 // ToolCallAccumulator holds the state for accumulating tool call data
+// ToolCallAccumulator holds per-tool-call state. The streaming path tracks
+// whether any arguments delta has been emitted; the non-streaming path buffers
+// Arguments.
 type ToolCallAccumulator struct {
-	ID        string
-	Name      string
-	Index     int
-	Arguments strings.Builder
+	ID               string
+	Name             string
+	Index            int
+	Arguments        strings.Builder
+	ArgumentsEmitted bool
 }
 
 func (u *claudeUsageTokens) Merge(usage gjson.Result) {
@@ -176,8 +180,14 @@ func ConvertClaudeResponseToOpenAI(_ context.Context, modelName string, original
 					Index: toolCallIndex,
 				}
 
-				// Don't output anything yet - wait for complete tool call
-				return [][]byte{}
+				// Emit the opening tool call chunk immediately with empty arguments so
+				// subsequent input_json_delta events can stream incrementally.
+				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.index", toolCallIndex)
+				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.id", toolCallID)
+				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.type", "function")
+				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.function.name", toolName)
+				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.function.arguments", "")
+				return [][]byte{template}
 			}
 		}
 		return [][]byte{}
@@ -202,17 +212,21 @@ func ConvertClaudeResponseToOpenAI(_ context.Context, modelName string, original
 					hasContent = true
 				}
 			case "input_json_delta":
-				// Tool use input delta - accumulate arguments for tool calls
-				if partialJSON := delta.Get("partial_json"); partialJSON.Exists() {
-					index := int(root.Get("index").Int())
-					if (*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator != nil {
-						if accumulator, exists := (*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator[index]; exists {
-							accumulator.Arguments.WriteString(partialJSON.String())
-						}
-					}
+				// Tool use input delta - forward each non-empty fragment as an
+				// OpenAI arguments delta so clients see arguments stream in.
+				partialJSON := delta.Get("partial_json").String()
+				if partialJSON == "" || (*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator == nil {
+					return [][]byte{}
 				}
-				// Don't output anything yet - wait for complete tool call
-				return [][]byte{}
+				index := int(root.Get("index").Int())
+				accumulator, exists := (*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator[index]
+				if !exists {
+					return [][]byte{}
+				}
+				accumulator.ArgumentsEmitted = true
+				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.index", accumulator.Index)
+				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.function.arguments", partialJSON)
+				return [][]byte{template}
 			}
 		}
 		if hasContent {
@@ -222,25 +236,16 @@ func ConvertClaudeResponseToOpenAI(_ context.Context, modelName string, original
 		}
 
 	case "content_block_stop":
-		// End of content block - output complete tool call if it's a tool_use block
+		// End of content block - emit "{}" for a tool call that streamed no arguments
 		index := int(root.Get("index").Int())
 		if (*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator != nil {
 			if accumulator, exists := (*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator[index]; exists {
-				// Build complete tool call with accumulated arguments
-				arguments := accumulator.Arguments.String()
-				if arguments == "" {
-					arguments = "{}"
-				}
-				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.index", accumulator.Index)
-				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.id", accumulator.ID)
-				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.type", "function")
-				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.function.name", accumulator.Name)
-				template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.function.arguments", arguments)
-
-				// Clean up the accumulator for this index
 				delete((*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator, index)
-
-				return [][]byte{template}
+				if !accumulator.ArgumentsEmitted {
+					template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.index", accumulator.Index)
+					template, _ = sjson.SetBytes(template, "choices.0.delta.tool_calls.0.function.arguments", "{}")
+					return [][]byte{template}
+				}
 			}
 		}
 		return [][]byte{}

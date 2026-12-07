@@ -275,6 +275,15 @@ func logAntigravityReasoningReplayDegraded(scope antigravityReasoningReplayScope
 }
 
 func prepareAntigravityGeminiReasoningReplayPayload(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, payload []byte) ([]byte, antigravityReasoningReplayScope, error) {
+	return prepareAntigravityGeminiReasoningReplayPayloadForCountTokens(ctx, modelName, req, opts, payload, false)
+}
+
+// prepareAntigravityGeminiReasoningReplayPayloadForCountTokens is the shared
+// implementation. countTokens relaxes the strict Gemini function call pairing
+// check because models.countTokens accepts partial or isolated Content
+// fragments (such as a single functionResponse turn used for token estimation)
+// that a real generateContent turn would reject.
+func prepareAntigravityGeminiReasoningReplayPayloadForCountTokens(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, payload []byte, countTokens bool) ([]byte, antigravityReasoningReplayScope, error) {
 	if !antigravityUsesReasoningReplayCache(modelName) {
 		return payload, antigravityReasoningReplayScope{}, nil
 	}
@@ -301,6 +310,12 @@ func prepareAntigravityGeminiReasoningReplayPayload(ctx context.Context, modelNa
 	// turn's first function call unsigned. Gemini rejects that, so re-assert the
 	// invariant the pre-replay sanitizer established.
 	updated = antigravityRepairUnsignedFirstFunctionCalls(updated)
+	if countTokens && !replayApplied && bytes.Equal(updated, payload) {
+		// The caller's fragment passed through untouched. Validating pairing here
+		// would reject partial Content that the upstream countTokens endpoint
+		// accepts for estimation.
+		return updated, scope, nil
+	}
 	if errPairing := internalsignature.ValidateGeminiFunctionCallPairing(updated); errPairing != nil {
 		originalPairingValid := internalsignature.ValidateGeminiFunctionCallPairing(payload) == nil
 		if replayApplied && originalPairingValid && scope.valid() {

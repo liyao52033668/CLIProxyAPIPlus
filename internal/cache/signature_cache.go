@@ -360,11 +360,14 @@ func HasValidSignature(modelName, signature string) bool {
 }
 
 func GetModelGroup(modelName string) string {
-	if strings.Contains(modelName, "gpt") {
+	// Model IDs reach this layer with mixed casing (catalog names, alias
+	// overrides, caller spellings), so normalize before matching the family.
+	normalized := strings.ToLower(strings.TrimSpace(modelName))
+	if strings.Contains(normalized, "gpt") {
 		return "gpt"
-	} else if strings.Contains(modelName, "claude") {
+	} else if strings.Contains(normalized, "claude") {
 		return "claude"
-	} else if strings.Contains(modelName, "gemini") {
+	} else if strings.Contains(normalized, "gemini") {
 		return "gemini"
 	}
 	return modelName

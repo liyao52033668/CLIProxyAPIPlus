@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -1486,8 +1487,19 @@ func (cfg *Config) SanitizeOAuthModelAlias() {
 	if len(cfg.OAuthModelAlias) == 0 {
 		return
 	}
+	// Walk raw keys in sorted order so that two raw keys normalizing to the same
+	// channel ("Claude" and "claude") always merge in the same order; the shared
+	// seen set keeps the surviving alias identical across runs.
+	rawChannels := make([]string, 0, len(cfg.OAuthModelAlias))
+	for rawChannel := range cfg.OAuthModelAlias {
+		rawChannels = append(rawChannels, rawChannel)
+	}
+	sort.Strings(rawChannels)
+
 	out := make(map[string][]OAuthModelAlias, len(cfg.OAuthModelAlias))
-	for rawChannel, aliases := range cfg.OAuthModelAlias {
+	seenByChannel := make(map[string]map[string]struct{}, len(cfg.OAuthModelAlias))
+	for _, rawChannel := range rawChannels {
+		aliases := cfg.OAuthModelAlias[rawChannel]
 		channel := strings.ToLower(strings.TrimSpace(rawChannel))
 		if channel == "" {
 			continue
@@ -1498,8 +1510,12 @@ func (cfg *Config) SanitizeOAuthModelAlias() {
 			out[channel] = nil
 			continue
 		}
-		seenAlias := make(map[string]struct{}, len(aliases))
-		clean := make([]OAuthModelAlias, 0, len(aliases))
+		seenAlias := seenByChannel[channel]
+		if seenAlias == nil {
+			seenAlias = make(map[string]struct{}, len(aliases))
+			seenByChannel[channel] = seenAlias
+		}
+		clean := out[channel]
 		for _, entry := range aliases {
 			name := strings.TrimSpace(entry.Name)
 			alias := strings.TrimSpace(entry.Alias)
@@ -1535,12 +1551,26 @@ func (cfg *Config) SanitizeOAuthSettings() {
 	if cfg == nil || len(cfg.OAuthSettings) == 0 {
 		return
 	}
-	out := make(map[string][]OAuthModelSetting, len(cfg.OAuthSettings))
-	for rawChannel, settings := range cfg.OAuthSettings {
+	// Concatenate entries of raw keys that normalize to the same channel in
+	// sorted raw-key order, so the merged order is deterministic across runs.
+	rawChannels := make([]string, 0, len(cfg.OAuthSettings))
+	for rawChannel := range cfg.OAuthSettings {
+		rawChannels = append(rawChannels, rawChannel)
+	}
+	sort.Strings(rawChannels)
+
+	grouped := make(map[string][]OAuthModelSetting, len(cfg.OAuthSettings))
+	for _, rawChannel := range rawChannels {
+		settings := cfg.OAuthSettings[rawChannel]
 		channel := strings.ToLower(strings.TrimSpace(rawChannel))
 		if channel == "" || len(settings) == 0 {
 			continue
 		}
+		grouped[channel] = append(grouped[channel], settings...)
+	}
+
+	out := make(map[string][]OAuthModelSetting, len(grouped))
+	for channel, settings := range grouped {
 		seen := make(map[string]struct{}, len(settings))
 		reversed := make([]OAuthModelSetting, 0, len(settings))
 		for i := len(settings) - 1; i >= 0; i-- {
@@ -2140,13 +2170,36 @@ func appendPath(path []string, key string) []string {
 	return newPath
 }
 
+// isPreservedPointerBoolPath reports whether path targets a pointer-backed *bool
+// field whose explicit false value must survive zero-value pruning on save.
+func isPreservedPointerBoolPath(path []string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	switch path[len(path)-1] {
+	case "cache-user-id", "disable-cooling",
+		"antigravity-signature-cache-enabled", "antigravity-signature-bypass-strict",
+		"stabilize-device-profile", "identity-guard":
+		return true
+	case "enabled":
+		// Only antigravity.connection-pool.enabled is pointer-backed (*bool).
+		return len(path) == 3 && path[0] == "antigravity" && path[1] == "connection-pool"
+	case "disable-image-generation":
+		// Only codex-api-key[].disable-image-generation is pointer-backed (*bool).
+		return len(path) == 2 && path[0] == "codex-api-key"
+	default:
+		return false
+	}
+}
+
 // isKnownDefaultValue returns true if the given node at the specified path
 // represents a known default value that should not be written to the config file.
 // This prevents non-zero defaults from polluting the config.
 func isKnownDefaultValue(path []string, node *yaml.Node) bool {
-	// Pointer-backed booleans (such as cache-user-id and disable-cooling): explicit
-	// false is meaningful and must be preserved.
-	if len(path) > 0 && (path[len(path)-1] == "cache-user-id" || path[len(path)-1] == "disable-cooling") && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {
+	// Pointer-backed booleans (such as cache-user-id, disable-cooling, and the
+	// provider-level flags listed above): explicit false is meaningful and must
+	// be preserved.
+	if isPreservedPointerBoolPath(path) && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {
 		return false
 	}
 

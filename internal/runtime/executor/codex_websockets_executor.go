@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1501,6 +1503,10 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 	misc.EnsureHeader(headers, ginHeaders, "x-codex-turn-state", "")
 	misc.EnsureHeader(headers, ginHeaders, "x-codex-turn-metadata", "")
 	misc.EnsureHeader(headers, ginHeaders, "x-client-request-id", "")
+	misc.EnsureHeader(headers, ginHeaders, "x-codex-window-id", "")
+	misc.EnsureHeader(headers, ginHeaders, "thread-id", "")
+	ensureMultiValueHeader(headers, ginHeaders, "x-codex-exclude")
+	ensureMultiValueHeader(headers, ginHeaders, "x-codex-exclude-stream-fields")
 	misc.EnsureHeader(headers, ginHeaders, "x-responsesapi-include-timing-metrics", "")
 	misc.EnsureHeader(headers, ginHeaders, "Version", "")
 	if isAPIKey {
@@ -1613,6 +1619,54 @@ func deleteHeaderCaseInsensitive(headers http.Header, key string) {
 		if strings.EqualFold(existingKey, key) {
 			delete(headers, existingKey)
 		}
+	}
+}
+
+// ensureMultiValueHeader copies all non-empty trimmed values for key from source
+// into target under the canonical header name, preserving repeated header lines.
+func ensureMultiValueHeader(target http.Header, source http.Header, key string) {
+	key = strings.TrimSpace(key)
+	if target == nil || source == nil || key == "" {
+		return
+	}
+	canonicalKey := textproto.CanonicalMIMEHeaderKey(key)
+	matchingKeys := make([]string, 0, 1)
+	for existingKey := range source {
+		if strings.EqualFold(existingKey, key) {
+			matchingKeys = append(matchingKeys, existingKey)
+		}
+	}
+	if len(matchingKeys) == 0 {
+		return
+	}
+	if len(matchingKeys) > 1 {
+		sort.Slice(matchingKeys, func(i, j int) bool {
+			if matchingKeys[i] == matchingKeys[j] {
+				return false
+			}
+			if matchingKeys[i] == canonicalKey {
+				return true
+			}
+			if matchingKeys[j] == canonicalKey {
+				return false
+			}
+			return matchingKeys[i] < matchingKeys[j]
+		})
+	}
+	values := make([]string, 0, len(source[matchingKeys[0]]))
+	for _, existingKey := range matchingKeys {
+		for _, raw := range source[existingKey] {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				values = append(values, trimmed)
+			}
+		}
+	}
+	if len(values) == 0 {
+		return
+	}
+	deleteHeaderCaseInsensitive(target, key)
+	for _, val := range values {
+		target.Add(canonicalKey, val)
 	}
 }
 

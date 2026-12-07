@@ -383,6 +383,19 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 			return false
 		}
 
+		if len(pending) > 1 && allCallsHaveID(pending) {
+			// Parallel calls with IDs may be answered in any order, so match
+			// responses 1-to-1 by id (and name) instead of by position. A single
+			// call keeps the positional path, which reports id mismatches more
+			// precisely.
+			if msg := validateGeminiPairingByID(contentsPath, i, pending, responses); msg != "" {
+				validationErr = fmt.Errorf("%s", msg)
+				return false
+			}
+			pending = nil
+			return true
+		}
+
 		for responseIndex, responseRef := range responses {
 			partPath := responseRef.path
 			response := responseRef.part.Get("functionResponse")
@@ -421,6 +434,70 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 		return true
 	})
 	return validationErr
+}
+
+// allCallsHaveID reports whether every pending functionCall carries a non-empty
+// id, which is what allows order-independent response matching.
+func allCallsHaveID(pending []geminiFunctionCallRef) bool {
+	if len(pending) == 0 {
+		return false
+	}
+	for _, call := range pending {
+		if call.id == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// validateGeminiPairingByID matches parallel functionResponse parts to the
+// pending functionCall parts 1-to-1 by id (and name) regardless of order. It
+// returns an empty string when the set is valid, otherwise a diagnosis.
+func validateGeminiPairingByID(contentsPath string, contentIndex int, pending []geminiFunctionCallRef, responses []geminiFunctionResponseRef) string {
+	// Index responses by id so duplicate ids are detected rather than silently
+	// matched twice.
+	byID := make(map[string]int, len(responses))
+	respIDs := make([]string, len(responses))
+	respNames := make([]string, len(responses))
+	for idx, responseRef := range responses {
+		response := responseRef.part.Get("functionResponse")
+		id := response.Get("id").String()
+		respIDs[idx] = id
+		respNames[idx] = response.Get("name").String()
+		if id == "" {
+			return fmt.Sprintf("%s: missing functionResponse.id for %s", responseRef.path, responseRef.path)
+		}
+		if _, dup := byID[id]; dup {
+			return fmt.Sprintf("%s[%d]: duplicate functionResponse.id %q", contentsPath, contentIndex, id)
+		}
+		byID[id] = idx
+	}
+
+	used := make([]bool, len(responses))
+	for _, call := range pending {
+		respIdx, ok := byID[call.id]
+		if !ok {
+			return fmt.Sprintf("%s[%d]: missing functionResponse for functionCall.id %q at %s", contentsPath, contentIndex, call.id, call.path)
+		}
+		if used[respIdx] {
+			return fmt.Sprintf("%s[%d]: functionResponse.id %q matched more than once", contentsPath, contentIndex, call.id)
+		}
+		used[respIdx] = true
+		responseName := respNames[respIdx]
+		if responseName == "" {
+			return fmt.Sprintf("%s: missing functionResponse.name", responses[respIdx].path)
+		}
+		if call.name != "" && responseName != call.name {
+			return fmt.Sprintf(
+				"%s: functionResponse.name %q does not match functionCall.name %q at %s",
+				responses[respIdx].path,
+				responseName,
+				call.name,
+				call.path,
+			)
+		}
+	}
+	return ""
 }
 
 func decodeGeminiThoughtSignature(sig string) ([]byte, error) {

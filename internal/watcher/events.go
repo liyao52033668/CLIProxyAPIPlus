@@ -28,20 +28,54 @@ func matchProvider(provider string, targets []string) (string, bool) {
 }
 
 func (w *Watcher) start(ctx context.Context) error {
+	w.watchMu.Lock()
 	if errAddConfig := w.watcher.Add(w.configPath); errAddConfig != nil {
+		w.watchMu.Unlock()
 		log.Errorf("failed to watch config file %s: %v", w.configPath, errAddConfig)
 		return errAddConfig
 	}
+	configInfo, _ := os.Stat(w.configPath)
+	configIsSymlink, configTarget := configSymlinkTarget(w.configPath)
 	log.Debugf("watching config file: %s", w.configPath)
 
-	if errAddAuthDir := w.watcher.Add(w.authDir); errAddAuthDir != nil {
-		log.Errorf("failed to watch auth directory %s: %v", w.authDir, errAddAuthDir)
+	authDir := w.currentAuthDir()
+	if errAddAuthDir := w.watcher.Add(authDir); errAddAuthDir != nil {
+		if errRemoveConfig := w.watcher.Remove(w.configPath); errRemoveConfig != nil {
+			log.Debugf("failed to clean up config file watch %s: %v", w.configPath, errRemoveConfig)
+		}
+		w.watchMu.Unlock()
+		log.Errorf("failed to watch auth directory %s: %v", authDir, errAddAuthDir)
 		return errAddAuthDir
 	}
-	log.Debugf("watching auth directory: %s", w.authDir)
-	w.watchMu.Lock()
+	log.Debugf("watching auth directory: %s", authDir)
+
+	// Editing tools and config managers replace config files atomically (write to
+	// a temp file, then rename over the target). A file-only watch follows the old
+	// inode and stops receiving events after the first replacement, so also watch
+	// the parent directory and re-attach the file watch when the inode changes.
+	watchedConfigDir := ""
+	configDir := filepath.Dir(filepath.Clean(strings.TrimSpace(w.configPath)))
+	if w.sameNormalizedAuthPath(configDir, authDir) {
+		watchedConfigDir = authDir
+	} else {
+		if absConfigDir, errAbsConfigDir := filepath.Abs(configDir); errAbsConfigDir == nil {
+			configDir = absConfigDir
+		}
+		if errAddConfigDir := w.watcher.Add(configDir); errAddConfigDir != nil {
+			log.Warnf("failed to watch config directory %s for %s; falling back to file watch only: %v", configDir, w.configPath, errAddConfigDir)
+		} else {
+			watchedConfigDir = configDir
+			log.Debugf("watching config directory %s for config file: %s", configDir, w.configPath)
+		}
+	}
+
 	w.started = true
-	w.watchedAuthDir = w.authDir
+	w.watchedConfigFile = w.configPath
+	w.watchedConfigTarget = configTarget
+	w.watchedConfigIsSymlink = configIsSymlink
+	w.watchedConfigInfo = configInfo
+	w.watchedConfigDir = watchedConfigDir
+	w.watchedAuthDir = authDir
 	w.watchMu.Unlock()
 
 	w.watchKiroIDETokenFile()
@@ -50,6 +84,109 @@ func (w *Watcher) start(ctx context.Context) error {
 
 	w.reloadClients(true, nil, false)
 	return nil
+}
+
+// configSymlinkTarget reports whether path is a symlink and, when it is, the
+// cleaned absolute target it resolves to.
+func configSymlinkTarget(path string) (bool, string) {
+	linfo, errLstat := os.Lstat(path)
+	if errLstat != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		return false, ""
+	}
+	link, errReadlink := os.Readlink(path)
+	if errReadlink != nil || strings.TrimSpace(link) == "" {
+		return true, ""
+	}
+	if !filepath.IsAbs(link) {
+		link = filepath.Join(filepath.Dir(path), link)
+	}
+	return true, filepath.Clean(link)
+}
+
+// removeConfigFileWatchLocked drops the tracked config file and symlink-target
+// watches. The caller must hold watchMu.
+func (w *Watcher) removeConfigFileWatchLocked() {
+	if w.watchedConfigFile != "" {
+		if errRemove := w.watcher.Remove(w.watchedConfigFile); errRemove != nil {
+			log.Debugf("failed to remove previous config file watch %s: %v", w.watchedConfigFile, errRemove)
+		}
+	}
+	if w.watchedConfigTarget != "" && !w.sameNormalizedAuthPath(w.watchedConfigTarget, w.watchedConfigFile) {
+		if errRemoveTarget := w.watcher.Remove(w.watchedConfigTarget); errRemoveTarget != nil {
+			log.Debugf("failed to remove previous config symlink target watch %s: %v", w.watchedConfigTarget, errRemoveTarget)
+		}
+	}
+	w.watchedConfigFile = ""
+	w.watchedConfigTarget = ""
+	w.watchedConfigInfo = nil
+}
+
+// refreshConfigFileWatch re-attaches the config file watch when the path now
+// refers to a different inode (atomic rename) or when it disappeared. It reports
+// whether the config file currently exists.
+func (w *Watcher) refreshConfigFileWatch() bool {
+	if w == nil || w.watcher == nil || w.stopped.Load() {
+		return false
+	}
+	curInfo, errStat := os.Stat(w.configPath)
+	curIsSymlink, curTarget := configSymlinkTarget(w.configPath)
+	w.watchMu.Lock()
+	defer w.watchMu.Unlock()
+	if !w.started || w.stopped.Load() || w.watcher == nil {
+		return errStat == nil
+	}
+	if errStat != nil {
+		w.removeConfigFileWatchLocked()
+		w.watchedConfigIsSymlink = curIsSymlink
+		return false
+	}
+	if w.watchedConfigFile != "" && w.watchedConfigInfo != nil && os.SameFile(w.watchedConfigInfo, curInfo) {
+		w.watchedConfigIsSymlink = curIsSymlink
+		return true
+	}
+	w.removeConfigFileWatchLocked()
+	if errAdd := w.watcher.Add(w.configPath); errAdd != nil {
+		log.Debugf("failed to re-watch config file %s: %v", w.configPath, errAdd)
+		w.watchedConfigIsSymlink = curIsSymlink
+		return true
+	}
+	w.watchedConfigFile = w.configPath
+	w.watchedConfigTarget = curTarget
+	w.watchedConfigIsSymlink = curIsSymlink
+	w.watchedConfigInfo = curInfo
+	log.Debugf("re-attached config file watch: %s", w.configPath)
+	return true
+}
+
+// isConfigEventPath reports whether an event path refers to the config file.
+// Besides a direct normalized match it accepts a case-variant filename in the
+// same directory when both paths resolve to the same file, which covers
+// case-insensitive volumes where fsnotify reports a different casing.
+func (w *Watcher) isConfigEventPath(normalizedName, normalizedConfigPath string) bool {
+	if normalizedName == "" || normalizedConfigPath == "" {
+		return false
+	}
+	if normalizedName == normalizedConfigPath {
+		return true
+	}
+	if filepath.Base(normalizedName) == filepath.Base(normalizedConfigPath) {
+		return w.sameNormalizedAuthPath(normalizedName, normalizedConfigPath)
+	}
+	if !strings.EqualFold(filepath.Base(normalizedName), filepath.Base(normalizedConfigPath)) {
+		return false
+	}
+	if !w.sameNormalizedAuthPath(filepath.Dir(normalizedName), filepath.Dir(normalizedConfigPath)) {
+		return false
+	}
+	eventInfo, errEventStat := os.Stat(normalizedName)
+	if errEventStat != nil {
+		return false
+	}
+	configInfo, errConfigStat := os.Stat(w.configPath)
+	if errConfigStat != nil {
+		return false
+	}
+	return os.SameFile(eventInfo, configInfo)
 }
 
 func (w *Watcher) watchKiroIDETokenFile() {
@@ -97,12 +234,14 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	configOps := fsnotify.Write | fsnotify.Create | fsnotify.Rename
 	normalizedName := w.normalizeAuthPath(event.Name)
 	normalizedConfigPath := w.normalizeAuthPath(w.configPath)
-	normalizedAuthDir := w.normalizeAuthPath(w.authDir)
-	isConfigEvent := normalizedName == normalizedConfigPath && event.Op&configOps != 0
+	normalizedAuthDir := w.normalizeAuthPath(w.currentAuthDir())
+	isConfigPath := w.isConfigEventPath(normalizedName, normalizedConfigPath)
+	isConfigEvent := isConfigPath && event.Op&configOps != 0
+	isConfigRemove := isConfigPath && event.Op&fsnotify.Remove != 0
 	authOps := fsnotify.Create | fsnotify.Write | fsnotify.Remove | fsnotify.Rename
 	isAuthJSON := filepath.Dir(normalizedName) == normalizedAuthDir && strings.HasSuffix(normalizedName, ".json") && event.Op&authOps != 0
 	isKiroIDEToken := w.isKiroIDETokenFile(event.Name) && event.Op&authOps != 0
-	if !isConfigEvent && !isAuthJSON && !isKiroIDEToken {
+	if !isConfigEvent && !isConfigRemove && !isAuthJSON && !isKiroIDEToken {
 		// Ignore unrelated files (e.g., cookie snapshots *.cookie) and other noise.
 		return
 	}
@@ -115,10 +254,15 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 	now := time.Now()
 	log.Debugf("file system event detected: %s %s", event.Op.String(), event.Name)
 
-	// Handle config file changes
-	if isConfigEvent {
-		log.Debugf("config file change details - operation: %s, timestamp: %s", event.Op.String(), now.Format("2006-01-02 15:04:05.000"))
-		w.scheduleConfigReload()
+	// Handle config file changes. A Remove on the old inode is what an atomic
+	// replace surfaces first, so refresh the file watch and reload when the path
+	// is live again.
+	if isConfigEvent || isConfigRemove {
+		exists := w.refreshConfigFileWatch()
+		if isConfigEvent || exists {
+			log.Debugf("config file change details - operation: %s, timestamp: %s", event.Op.String(), now.Format("2006-01-02 15:04:05.000"))
+			w.scheduleConfigReload()
+		}
 		return
 	}
 
