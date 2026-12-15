@@ -84,15 +84,35 @@ func BuildOpenAIResponseWithReasoning(content, reasoningContent string, toolUses
 				"finish_reason": finishReason,
 			},
 		},
-		"usage": map[string]any{
-			"prompt_tokens":     usageInfo.InputTokens,
-			"completion_tokens": usageInfo.OutputTokens,
-			"total_tokens":      usageInfo.InputTokens + usageInfo.OutputTokens,
-		},
+		"usage": buildOpenAIUsage(usageInfo),
 	}
 
 	result, _ := json.Marshal(response)
 	return result
+}
+
+// buildOpenAIUsage renders a usage.Detail as an OpenAI usage object. Cache
+// read/write tokens are folded into prompt_tokens (OpenAI counts the full
+// prompt there) and cache reads are also reported in prompt_tokens_details.
+func buildOpenAIUsage(usageInfo usage.Detail) map[string]any {
+	promptTokens := usageInfo.InputTokens + usageInfo.CacheCreationTokens + usageInfo.CacheReadTokens
+	completionTokens := usageInfo.OutputTokens
+	totalTokens := usageInfo.TotalTokens
+	if totalTokens < promptTokens+completionTokens {
+		totalTokens = promptTokens + completionTokens
+	}
+
+	payload := map[string]any{
+		"prompt_tokens":     promptTokens,
+		"completion_tokens": completionTokens,
+		"total_tokens":      totalTokens,
+	}
+	if usageInfo.CacheReadTokens != 0 {
+		payload["prompt_tokens_details"] = map[string]any{
+			"cached_tokens": usageInfo.CacheReadTokens,
+		}
+	}
+	return payload
 }
 
 // mapKiroStopReasonToOpenAI converts Kiro/Claude stop_reason to OpenAI finish_reason
@@ -252,11 +272,7 @@ func BuildOpenAIStreamUsageChunk(model string, usageInfo usage.Detail) []byte {
 		"created": time.Now().Unix(),
 		"model":   model,
 		"choices": []map[string]any{},
-		"usage": map[string]any{
-			"prompt_tokens":     usageInfo.InputTokens,
-			"completion_tokens": usageInfo.OutputTokens,
-			"total_tokens":      usageInfo.InputTokens + usageInfo.OutputTokens,
-		},
+		"usage":   buildOpenAIUsage(usageInfo),
 	}
 
 	result, _ := json.Marshal(chunk)

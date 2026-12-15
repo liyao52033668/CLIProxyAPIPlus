@@ -21,8 +21,16 @@ func ConvertInteractionsRequestToClaude(modelName string, inputRawJSON []byte, s
 	out = copyInteractionsSystemToClaude(out, root)
 	out = copyInteractionsGenerationConfigToClaude(out, root)
 	messageAccumulator := translatorcommon.NewClaudeMessageAccumulator(int(root.Get("input.#").Int()))
+	messageAccumulator.UseTopLevelSystem(translatorcommon.ClaudeTopLevelSystemItemsFor(nil, modelName))
 	appendInteractionsInputToClaudeMessages(messageAccumulator, root.Get("input"))
 	out = translatorcommon.SetRawArrayItems(out, "messages", messageAccumulator.Messages())
+	if blocks := messageAccumulator.UnemittedSystemBlocks(); len(blocks) > 0 {
+		if existing := gjson.GetBytes(out, "system").String(); existing != "" {
+			block, _ := sjson.SetBytes([]byte(`{"type":"text"}`), "text", existing)
+			blocks = append([][]byte{block}, blocks...)
+		}
+		out = translatorcommon.SetRawArrayItems(out, "system", blocks)
+	}
 	out = copyInteractionsToolsToClaude(out, root)
 	return out
 }
@@ -162,6 +170,9 @@ func appendInteractionsInputItemToClaude(accumulator *translatorcommon.ClaudeMes
 		if role := step.Get("role").String(); role == "model" || role == "assistant" {
 			wrapped, _ = sjson.SetBytes(wrapped, "type", "model_output")
 		}
+		if step.Get("role").String() == "system" {
+			wrapped, _ = sjson.SetBytes(wrapped, "role", "system")
+		}
 		wrapped, _ = sjson.SetRawBytes(wrapped, "content", []byte(step.Get("parts").Raw))
 		appendInteractionsStepToClaude(accumulator, gjson.ParseBytes(wrapped), "user")
 		return
@@ -181,7 +192,7 @@ func appendInteractionsInputItemToClaude(accumulator *translatorcommon.ClaudeMes
 
 func appendInteractionsStepToClaude(accumulator *translatorcommon.ClaudeMessageAccumulator, step gjson.Result, defaultRole string) {
 	role := defaultRole
-	if stepRole := step.Get("role").String(); stepRole == "user" || stepRole == "assistant" {
+	if stepRole := step.Get("role").String(); stepRole == "user" || stepRole == "assistant" || stepRole == "system" {
 		role = stepRole
 	}
 	contentItems := make([][]byte, 0, 4)
@@ -192,6 +203,9 @@ func appendInteractionsStepToClaude(accumulator *translatorcommon.ClaudeMessageA
 		contentItems = append(contentItems, part)
 	} else if stepContent.IsArray() {
 		stepContent.ForEach(func(_, part gjson.Result) bool {
+			if role == "system" && !part.Get("text").Exists() {
+				return true
+			}
 			if converted := interactionsContentToClaude(part, role); len(converted) > 0 {
 				contentItems = append(contentItems, converted)
 			}
@@ -212,7 +226,7 @@ func appendInteractionsStepToClaude(accumulator *translatorcommon.ClaudeMessageA
 }
 
 func interactionsContentToClaude(part gjson.Result, role string) []byte {
-	partType := part.Get("type").String()
+	partType := strings.ToLower(strings.TrimSpace(part.Get("type").String()))
 	if partType == "" && part.Get("text").Exists() {
 		partType = "text"
 	}

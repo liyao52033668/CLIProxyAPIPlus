@@ -608,7 +608,20 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	if unauthorizedCount == total {
 		return newTerminalAuthUnavailableError(s.latestUnauthorizedErrorLocked(providers, model, tried))
 	}
-	return &Error{Code: "auth_unavailable", Message: "no auth available"}
+	var counts unavailableReasonCounts
+	predicate := triedPredicate(tried)
+	for _, providerKey := range providers {
+		providerState := s.providers[providerKey]
+		if providerState == nil {
+			continue
+		}
+		shard := providerState.ensureModelLocked(canonicalModelKey(model), now)
+		if shard == nil {
+			continue
+		}
+		shard.recordUnavailableReasonsLocked(&counts, model, now, predicate)
+	}
+	return newAuthUnavailableErrorWithSummary(counts.summary())
 }
 
 // latestUnauthorizedErrorLocked returns the most recent LastError among
@@ -1157,7 +1170,24 @@ func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicat
 	if unauthorizedCount == total {
 		return newTerminalAuthUnavailableError(m.latestUnauthorizedErrorLocked(predicate))
 	}
-	return &Error{Code: "auth_unavailable", Message: "no auth available"}
+	var counts unavailableReasonCounts
+	m.recordUnavailableReasonsLocked(&counts, model, now, predicate)
+	return newAuthUnavailableErrorWithSummary(counts.summary())
+}
+
+func (m *modelScheduler) recordUnavailableReasonsLocked(counts *unavailableReasonCounts, model string, now time.Time, predicate func(*scheduledAuth) bool) {
+	if m == nil || counts == nil {
+		return
+	}
+	for _, entry := range m.entries {
+		if predicate != nil && !predicate(entry) {
+			continue
+		}
+		if entry == nil || entry.auth == nil {
+			continue
+		}
+		counts.recordCandidate(entry.auth, model, now)
+	}
 }
 
 // availabilitySummaryLocked summarizes total candidates, cooldown count,

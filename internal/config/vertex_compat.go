@@ -56,11 +56,15 @@ type VertexCompatModel struct {
 
 	// DisplayName is the optional human-readable name shown in model catalogs.
 	DisplayName string `yaml:"display-name,omitempty" json:"display-name,omitempty"`
+
+	// MaxContextLength overrides the context window advertised to Codex clients.
+	MaxContextLength int `yaml:"max-context-length,omitempty" json:"max-context-length,omitempty"`
 }
 
-func (m VertexCompatModel) GetName() string        { return m.Name }
-func (m VertexCompatModel) GetAlias() string       { return m.Alias }
-func (m VertexCompatModel) GetDisplayName() string { return m.DisplayName }
+func (m VertexCompatModel) GetName() string          { return m.Name }
+func (m VertexCompatModel) GetAlias() string         { return m.Alias }
+func (m VertexCompatModel) GetDisplayName() string   { return m.DisplayName }
+func (m VertexCompatModel) GetMaxContextLength() int { return m.MaxContextLength }
 
 // SanitizeVertexCompatKeys deduplicates and normalizes Vertex-compatible API key credentials.
 func (cfg *Config) SanitizeVertexCompatKeys() {

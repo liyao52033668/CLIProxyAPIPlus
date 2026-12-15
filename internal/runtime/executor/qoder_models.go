@@ -136,8 +136,7 @@ func cloneQoderModelCatalog(catalog QoderModelCatalog) QoderModelCatalog {
 		if model == nil {
 			continue
 		}
-		modelClone := *model
-		cloned.Models = append(cloned.Models, &modelClone)
+		cloned.Models = append(cloned.Models, registry.CloneModelInfo(model))
 	}
 	for modelKey, contract := range catalog.Contracts {
 		cloned.Contracts[modelKey] = contract
@@ -203,18 +202,43 @@ type QoderModelContract struct {
 	Source         string
 	IsReasoning    bool
 	AliyunUserType string
+	// DisplayName is the model's official display name from the catalog.
+	DisplayName string
+	// IsVL reports whether the catalog marks the model as vision-capable.
+	IsVL bool
+	// MaxInputTokens is the catalog's input context window.
+	MaxInputTokens int
+	// Efforts is a comma-separated list of supported reasoning effort levels.
+	Efforts string
+	// DefaultEffort is the catalog's default reasoning effort level.
+	DefaultEffort string
+	// CanDisableThinking reports whether the catalog exposes a disabled state.
+	CanDisableThinking bool
 }
 
 type qoderModelContract = QoderModelContract
 
 func fetchQoderModelContract(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config, modelKey string) QoderModelContract {
+	if contract, ok := LoadQoderModelContract(QoderModelContractAuthID(auth), modelKey); ok {
+		return contract
+	}
+	// Execute/ExecuteStream must never trigger a remote model list fetch. Fall
+	// back to the cached catalog (including stale entries) so the first request
+	// after a cache warm still receives catalog metadata without network I/O.
 	_ = ctx
 	_ = cfg
-	contract, ok := LoadQoderModelContract(QoderModelContractAuthID(auth), modelKey)
-	if !ok {
+	catalog, ok := sharedQoderModelCatalogCache.load(auth)
+	if !ok || len(catalog.Contracts) == 0 {
 		return QoderModelContract{}
 	}
-	return contract
+	if authID := QoderModelContractAuthID(auth); authID != "" {
+		StoreQoderModelContracts(authID, catalog.Contracts)
+	}
+	normalized := normalizeQoderModelContractCacheKey(modelKey)
+	if contract, found := catalog.Contracts[normalized]; found {
+		return contract
+	}
+	return QoderModelContract{}
 }
 
 func fetchQoderModelArray(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) (gjson.Result, bool) {
@@ -472,7 +496,7 @@ func qoderModelInfoFromResult(value gjson.Result, now int64) *registry.ModelInfo
 	}
 	var model *registry.ModelInfo
 	if staticInfo != nil {
-		model = staticInfo
+		model = registry.CloneModelInfo(staticInfo)
 	} else {
 		model = &registry.ModelInfo{
 			ID:      id,
@@ -513,12 +537,13 @@ func qoderModelInfoFromResult(value gjson.Result, now int64) *registry.ModelInfo
 		model.Description = displayName + " via Qoder"
 	}
 
-	if contextLength := firstPositiveIntResult(value,
+	contextLength := firstPositiveIntResult(value,
 		"context_length",
 		"contextLength",
 		"max_input_tokens",
 		"maxInputTokens",
-	); contextLength > 0 {
+	)
+	if contextLength > 0 {
 		model.ContextLength = contextLength
 	}
 	if maxCompletionTokens := firstPositiveIntResult(value,
@@ -543,6 +568,93 @@ func qoderModelInfoFromResult(value gjson.Result, now int64) *registry.ModelInfo
 	}
 	model.IsFree = value.Get("is_free").Bool()
 
+	// Rich capability metadata exposed through /v1/models.
+	if value.Get("enable").Exists() {
+		enabled := qoderTruthyResult(value.Get("enable"))
+		model.QoderEnabled = &enabled
+	}
+	if reason := strings.TrimSpace(firstNonEmptyResult(value, "disabled_reason", "disabledReason", "disabled_message")); reason != "" {
+		model.DisabledReason = reason
+	}
+	if windows := value.Get("context_config"); windows.Exists() && windows.IsObject() {
+		var labels []string
+		var lengths []int
+		seen := make(map[string]bool)
+		selected := 0
+		windows.ForEach(func(label, conf gjson.Result) bool {
+			name := strings.TrimSpace(label.String())
+			tokens := int(conf.Get("token_count").Int())
+			if tokens <= 0 || name == "" || seen[name] {
+				return true
+			}
+			seen[name] = true
+			if conf.Get("is_default").Bool() {
+				selected = len(labels)
+			}
+			labels = append(labels, name)
+			lengths = append(lengths, tokens)
+			return true
+		})
+		if len(labels) > 0 {
+			model.ContextWindowLabels, model.ContextWindows = labels, lengths
+			model.ContextWindowDefault = labels[selected]
+			if contextLength <= 0 {
+				model.ContextLength = lengths[selected]
+			}
+		}
+	}
+	thinkingCfg := value.Get("thinking_config")
+	if thinkingCfg.Exists() && thinkingCfg.IsObject() {
+		efforts := thinkingCfg.Get("enabled.efforts")
+		if efforts.Exists() && efforts.IsObject() {
+			model.ReasoningEfforts = nil
+			model.ReasoningDefaultEffort = ""
+			for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
+				if efforts.Get(level).Exists() {
+					model.ReasoningEfforts = append(model.ReasoningEfforts, level)
+					if model.ReasoningDefaultEffort == "" && efforts.Get(level+".is_default").Bool() {
+						model.ReasoningDefaultEffort = level
+					}
+				}
+			}
+			if model.ReasoningDefaultEffort == "" && len(model.ReasoningEfforts) > 0 {
+				model.ReasoningDefaultEffort = model.ReasoningEfforts[len(model.ReasoningEfforts)/2]
+			}
+		}
+		if thinkingCfg.Get("disabled").Exists() {
+			model.ReasoningCanDisable = true
+		}
+	}
+	if model.PriceFactor != nil {
+		promo := value.Get("promotion")
+		peak := promo.Get("before_promotion_price_factor")
+		if peak.Type == gjson.Number {
+			factor := peak.Float()
+			model.PriceFactorPeak = &factor
+			discount := promo.Get("discount_factor")
+			if discount.Type == gjson.Number && discount.Float() > 0 && discount.Float() <= 1 {
+				valley := factor * discount.Float()
+				model.PriceFactorValley = &valley
+			}
+		}
+		if promo.Exists() && promo.IsObject() {
+			model.OffPeakActive = promo.Get("active").Bool()
+			model.OffPeakWindowStart = strings.TrimSpace(promo.Get("window_start").String())
+			model.OffPeakWindowEnd = strings.TrimSpace(promo.Get("window_end").String())
+			model.OffPeakTimezone = strings.TrimSpace(promo.Get("timezone").String())
+			model.OffPeakDescription = strings.TrimSpace(firstNonEmptyResult(promo, "description.zh", "description.en", "description"))
+		}
+	}
+	model.SupportsVision = qoderTruthyResult(value.Get("is_vl")) || qoderTruthyResult(value.Get("supportsImages")) || qoderTruthyResult(value.Get("vision"))
+	if value.Get("supportsToolCall").Exists() {
+		model.SupportsToolCalls = qoderTruthyResult(value.Get("supportsToolCall"))
+	} else {
+		model.SupportsToolCalls = true
+	}
+	if model.SupportsVision {
+		model.SupportedInputModalities = []string{"TEXT", "IMAGE"}
+	}
+
 	return model
 }
 
@@ -550,6 +662,9 @@ func QoderModelContractFromResult(value gjson.Result) QoderModelContract {
 	contract := QoderModelContract{
 		Source:         strings.TrimSpace(firstNonEmptyResult(value, "source", "model_source", "modelSource")),
 		AliyunUserType: strings.TrimSpace(firstNonEmptyResult(value, "aliyun_user_type", "aliyunUserType", "user_type", "userType")),
+		DisplayName:    strings.TrimSpace(firstNonEmptyResult(value, "display_name", "displayName", "name", "label")),
+		IsVL:           qoderTruthyResult(value.Get("is_vl")) || qoderTruthyResult(value.Get("supportsImages")) || qoderTruthyResult(value.Get("vision")),
+		MaxInputTokens: firstPositiveIntResult(value, "max_input_tokens", "maxInputTokens", "context_length", "contextLength"),
 	}
 	for _, path := range []string{"is_reasoning", "isReasoning", "reasoning", "supports_reasoning", "supportsReasoning"} {
 		result := value.Get(path)
@@ -558,6 +673,28 @@ func QoderModelContractFromResult(value gjson.Result) QoderModelContract {
 		}
 		contract.IsReasoning = qoderTruthyResult(result)
 		break
+	}
+	thinking := value.Get("thinking_config")
+	if thinking.Exists() && thinking.IsObject() {
+		if thinking.Get("disabled").Exists() {
+			contract.CanDisableThinking = true
+		}
+		efforts := thinking.Get("enabled.efforts")
+		if efforts.Exists() && efforts.IsObject() {
+			levels := make([]string, 0, 6)
+			for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
+				if efforts.Get(level).Exists() {
+					levels = append(levels, level)
+					if contract.DefaultEffort == "" && efforts.Get(level+".is_default").Bool() {
+						contract.DefaultEffort = level
+					}
+				}
+			}
+			contract.Efforts = strings.Join(levels, ",")
+			if contract.DefaultEffort == "" && len(levels) > 0 {
+				contract.DefaultEffort = levels[len(levels)/2]
+			}
+		}
 	}
 	return contract
 }

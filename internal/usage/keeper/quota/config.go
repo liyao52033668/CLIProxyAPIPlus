@@ -18,6 +18,8 @@ type ProviderConfigs struct {
 	Kimi                APICallConfig
 	Qoder               APICallConfig
 	CommandCode         APICallConfig
+	Qwenwork            APICallConfig
+	QwenworkWallets     APICallConfig
 }
 
 func DefaultProviderConfigs() ProviderConfigs {
@@ -110,6 +112,22 @@ func DefaultProviderConfigs() ProviderConfigs {
 				"User-Agent":    "qoder/" + qoderauth.CosyVersion,
 			},
 		},
+		Qwenwork: APICallConfig{
+			Method: "GET",
+			URL:    "https://gateway.qwenwork.cn/api/v1/adapter/user/account-context?include=user,plan,quota",
+			Headers: map[string]string{
+				"Authorization": "Bearer $TOKEN$",
+				"Accept":        "application/json",
+			},
+		},
+		QwenworkWallets: APICallConfig{
+			Method: "GET",
+			URL:    "https://gateway.qwenwork.cn/api/v1/adapter/user/wallets",
+			Headers: map[string]string{
+				"Authorization": "Bearer $TOKEN$",
+				"Accept":        "application/json",
+			},
+		},
 		CommandCode: APICallConfig{
 			Method: "GET",
 			URL:    "https://api.commandcode.ai/internal/usage/summary",
@@ -127,7 +145,7 @@ func DefaultProviderConfigs() ProviderConfigs {
 }
 
 func (c ProviderConfigs) APICallTemplates() []APICallConfig {
-	templates := make([]APICallConfig, 0, len(c.Antigravity)+8)
+	templates := make([]APICallConfig, 0, len(c.Antigravity)+10)
 	templates = append(templates, c.Antigravity...)
 	templates = append(templates,
 		c.Codex,
@@ -138,6 +156,8 @@ func (c ProviderConfigs) APICallTemplates() []APICallConfig {
 		c.Kimi,
 		c.Qoder,
 		c.CommandCode,
+		c.Qwenwork,
+		c.QwenworkWallets,
 	)
 	return templates
 }

@@ -29,6 +29,7 @@ var oauthProviders = []oauthProvider{
 	{"Command Code", "commandcode-auth-url", "🟨"},
 	{"Alysis", "alysis-auth-url", "🟥"},
 	{"Meta", "meta-auth-url", "🔵"},
+	{"QwenWork", "qwenwork-auth-url", "🟠"},
 }
 
 // oauthTabModel handles OAuth login flows.
@@ -47,6 +48,7 @@ type oauthTabModel struct {
 	authURL       string // auth URL to display
 	authState     string // OAuth state parameter
 	providerName  string // current provider name
+	deviceFlow    bool   // true for polling/device flows that do not accept manual callbacks
 	callbackInput textinput.Model
 	inputActive   bool // true when user is typing callback URL
 }
@@ -66,6 +68,7 @@ type oauthStartMsg struct {
 	url          string
 	state        string
 	providerName string
+	deviceFlow   bool
 	err          error
 }
 
@@ -110,11 +113,18 @@ func (m oauthTabModel) Update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 		m.authURL = msg.url
 		m.authState = msg.state
 		m.providerName = msg.providerName
+		m.deviceFlow = msg.deviceFlow
 		m.state = oauthRemote
 		m.callbackInput.SetValue("")
+		m.message = ""
+		if msg.deviceFlow {
+			m.callbackInput.Blur()
+			m.inputActive = false
+			m.viewport.SetContent(m.renderContent())
+			return m, m.pollOAuthStatus(msg.state)
+		}
 		m.callbackInput.Focus()
 		m.inputActive = true
-		m.message = ""
 		m.viewport.SetContent(m.renderContent())
 		// Also start polling in the background
 		return m, tea.Batch(textinput.Blink, m.pollOAuthStatus(msg.state))
@@ -177,6 +187,9 @@ func (m oauthTabModel) Update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 		if m.state == oauthRemote {
 			switch msg.String() {
 			case "c", "C":
+				if m.deviceFlow {
+					return m, nil
+				}
 				// Re-activate input
 				m.inputActive = true
 				m.callbackInput.Focus()
@@ -187,6 +200,7 @@ func (m oauthTabModel) Update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 				m.message = ""
 				m.authURL = ""
 				m.authState = ""
+				m.deviceFlow = false
 				m.viewport.SetContent(m.renderContent())
 				return m, nil
 			}
@@ -256,6 +270,7 @@ func (m oauthTabModel) startOAuth(provider oauthProvider) tea.Cmd {
 
 		authURL := getString(data, "url")
 		state := getString(data, "state")
+		flow := strings.ToLower(strings.TrimSpace(getString(data, "flow")))
 		if authURL == "" {
 			return oauthStartMsg{err: fmt.Errorf("no auth URL returned for %s", provider.name)}
 		}
@@ -263,12 +278,16 @@ func (m oauthTabModel) startOAuth(provider oauthProvider) tea.Cmd {
 		// Try to open browser (best effort)
 		_ = openBrowser(authURL)
 
-		return oauthStartMsg{url: authURL, state: state, providerName: provider.name}
+		deviceFlow := flow == "device" || provider.apiPath == "qwenwork-auth-url"
+		return oauthStartMsg{url: authURL, state: state, providerName: provider.name, deviceFlow: deviceFlow}
 	}
 }
 
 func (m oauthTabModel) submitCallback(callbackURL string) tea.Cmd {
 	return func() tea.Msg {
+		if m.deviceFlow {
+			return oauthCallbackSubmitMsg{err: fmt.Errorf("manual callback is not supported for %s", m.providerName)}
+		}
 		// Determine provider from current context
 		providerKey := ""
 		for _, p := range oauthProviders {
@@ -294,6 +313,9 @@ func (m oauthTabModel) submitCallback(callbackURL string) tea.Cmd {
 				}
 				break
 			}
+		}
+		if providerKey == "" {
+			return oauthCallbackSubmitMsg{err: fmt.Errorf("manual callback is not supported for %s", m.providerName)}
 		}
 
 		body := map[string]string{
@@ -437,22 +459,27 @@ func (m oauthTabModel) renderRemoteMode() string {
 	}
 	sb.WriteString("\n")
 
-	sb.WriteString(helpStyle.Render(T("oauth_remote_hint")))
-	sb.WriteString("\n\n")
+	if !m.deviceFlow {
+		sb.WriteString(helpStyle.Render(T("oauth_remote_hint")))
+		sb.WriteString("\n\n")
 
-	// Callback URL input
-	sb.WriteString(lipgloss.NewStyle().Bold(true).Foreground(colorInfo).Render(T("oauth_callback_url")))
-	sb.WriteString("\n")
-
-	if m.inputActive {
-		sb.WriteString(m.callbackInput.View())
+		// Callback URL input
+		sb.WriteString(lipgloss.NewStyle().Bold(true).Foreground(colorInfo).Render(T("oauth_callback_url")))
 		sb.WriteString("\n")
-		sb.WriteString(helpStyle.Render("  " + T("enter_submit") + " • " + T("esc_cancel")))
-	} else {
-		sb.WriteString(helpStyle.Render(T("oauth_press_c")))
-	}
 
-	sb.WriteString("\n\n")
+		if m.inputActive {
+			sb.WriteString(m.callbackInput.View())
+			sb.WriteString("\n")
+			sb.WriteString(helpStyle.Render("  " + T("enter_submit") + " • " + T("esc_cancel")))
+		} else {
+			sb.WriteString(helpStyle.Render(T("oauth_press_c")))
+		}
+
+		sb.WriteString("\n\n")
+	} else {
+		sb.WriteString(helpStyle.Render(T("oauth_press_esc")))
+		sb.WriteString("\n\n")
+	}
 	sb.WriteString(warningStyle.Render(T("oauth_waiting")))
 
 	return sb.String()

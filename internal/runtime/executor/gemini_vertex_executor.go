@@ -4,11 +4,9 @@
 package executor
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -619,99 +617,18 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 		return nil, errDo
 	}
 
-	out := make(chan cliproxyexecutor.StreamChunk, 16)
-	go func() {
-		defer close(out)
-		defer reporter.EnsurePublished(ctx)
-		defer helps.CloseResponseBody(e.Identifier(), httpResp.Body)
-		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
-		var terminalDelivered bool
-		var sawFinishReason bool
-		var param any
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			reporter.ObserveResponseModel(line)
-			filtered := helps.FilterSSEUsageMetadata(line)
-			payload := helps.JSONPayload(filtered)
-			if !sawFinishReason && geminiStreamHasFinishSignal(payload) {
-				sawFinishReason = true
-			}
-			if detail, ok := helps.ParseGeminiStreamUsage(line); ok {
-				streamUsage.Observe(detail, true)
-			}
-			if blockMsg, blocked := geminiPromptBlockErrorMessage(payload); blocked {
-				blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
-				helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
-				if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
-					reporter.PublishFailure(ctx, blockErr)
-				}
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
-				case <-ctx.Done():
-				}
-				return
-			}
-			if len(payload) == 0 {
-				continue
-			}
-			lines := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(payload), &param)
-			for i := range lines {
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
-					if helps.IsGeminiTerminalStreamChunk(lines[i]) {
-						terminalDelivered = true
-					}
-				case <-ctx.Done():
-					return
-				}
-			}
-		}
-		if errScan := scanner.Err(); errScan != nil {
-			if terminalDelivered && errors.Is(errScan, context.Canceled) {
-				return
-			}
-			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
-			if !streamUsage.PublishFailure(ctx, reporter, errScan) {
-				reporter.PublishFailure(ctx, errScan)
-			}
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
-			case <-ctx.Done():
-			}
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if from == sdktranslator.FormatClaude && !sawFinishReason {
-			truncErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before finishReason"}
-			helps.RecordAPIResponseError(ctx, e.cfg, truncErr)
-			if !streamUsage.PublishFailure(ctx, reporter, truncErr) {
-				reporter.PublishFailure(ctx, truncErr)
-			}
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: truncErr}:
-			case <-ctx.Done():
-			}
-			return
-		}
-		lines := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, []byte("[DONE]"), &param)
-		for i := range lines {
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
-				if helps.IsGeminiTerminalStreamChunk(lines[i]) {
-					terminalDelivered = true
-				}
-			case <-ctx.Done():
-				return
-			}
-		}
-		reporter.EnsurePublished(ctx)
-	}()
+	out := runGeminiSSEStream(ctx, geminiSSEStreamConfig{
+		cfg:            e.cfg,
+		identifier:     e.Identifier(),
+		body:           httpResp.Body,
+		from:           from,
+		to:             to,
+		model:          req.Model,
+		originalReq:    opts.OriginalRequest,
+		translatedBody: body,
+		reporter:       reporter,
+		useZeroGuard:   false,
+	})
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
@@ -790,99 +707,18 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 		return nil, errDo
 	}
 
-	out := make(chan cliproxyexecutor.StreamChunk, 16)
-	go func() {
-		defer close(out)
-		defer reporter.EnsurePublished(ctx)
-		defer helps.CloseResponseBody(e.Identifier(), httpResp.Body)
-		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
-		var terminalDelivered bool
-		var sawFinishReason bool
-		var param any
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			reporter.ObserveResponseModel(line)
-			filtered := helps.FilterSSEUsageMetadata(line)
-			payload := helps.JSONPayload(filtered)
-			if !sawFinishReason && geminiStreamHasFinishSignal(payload) {
-				sawFinishReason = true
-			}
-			if detail, ok := helps.ParseGeminiStreamUsage(line); ok {
-				streamUsage.Observe(detail, true)
-			}
-			if blockMsg, blocked := geminiPromptBlockErrorMessage(payload); blocked {
-				blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
-				helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
-				if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
-					reporter.PublishFailure(ctx, blockErr)
-				}
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
-				case <-ctx.Done():
-				}
-				return
-			}
-			if len(payload) == 0 {
-				continue
-			}
-			lines := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(payload), &param)
-			for i := range lines {
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
-					if helps.IsGeminiTerminalStreamChunk(lines[i]) {
-						terminalDelivered = true
-					}
-				case <-ctx.Done():
-					return
-				}
-			}
-		}
-		if errScan := scanner.Err(); errScan != nil {
-			if terminalDelivered && errors.Is(errScan, context.Canceled) {
-				return
-			}
-			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
-			if !streamUsage.PublishFailure(ctx, reporter, errScan) {
-				reporter.PublishFailure(ctx, errScan)
-			}
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
-			case <-ctx.Done():
-			}
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if from == sdktranslator.FormatClaude && !sawFinishReason {
-			truncErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before finishReason"}
-			helps.RecordAPIResponseError(ctx, e.cfg, truncErr)
-			if !streamUsage.PublishFailure(ctx, reporter, truncErr) {
-				reporter.PublishFailure(ctx, truncErr)
-			}
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: truncErr}:
-			case <-ctx.Done():
-			}
-			return
-		}
-		lines := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, []byte("[DONE]"), &param)
-		for i := range lines {
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
-				if helps.IsGeminiTerminalStreamChunk(lines[i]) {
-					terminalDelivered = true
-				}
-			case <-ctx.Done():
-				return
-			}
-		}
-		reporter.EnsurePublished(ctx)
-	}()
+	out := runGeminiSSEStream(ctx, geminiSSEStreamConfig{
+		cfg:            e.cfg,
+		identifier:     e.Identifier(),
+		body:           httpResp.Body,
+		from:           from,
+		to:             to,
+		model:          req.Model,
+		originalReq:    opts.OriginalRequest,
+		translatedBody: body,
+		reporter:       reporter,
+		useZeroGuard:   false,
+	})
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 

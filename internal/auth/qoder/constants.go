@@ -1,7 +1,10 @@
 // Package qoder provides OAuth2 authentication functionality for the Qoder provider.
 package qoder
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Qoder login configuration
 const (
@@ -9,7 +12,11 @@ const (
 	AuthBase     = "https://qoder.com"
 	CenterBase   = "https://center.qoder.sh"
 	ChatBase     = "https://api3.qoder.sh"
-	OpenAPIBase  = "https://openapi.qoder.sh"
+	// ChatBaseFallbacks are the official inference host candidates in order.
+	// Switching hosts does not invalidate the COSY signature because it only
+	// covers the request path.
+	ChatBaseFallbacks = "https://api3.qoder.sh,https://api2.qoder.sh,https://api1.qoder.sh"
+	OpenAPIBase       = "https://openapi.qoder.sh"
 	// CosyVersion is the compile-time fallback qodercli version; the live value
 	// is resolved from the remote channel manifest via GetCosyVersion.
 	CosyVersion = "1.1.5"
@@ -51,12 +58,34 @@ const (
 
 // Chat endpoint path
 const (
-	ChatPath       = "/algo/api/v2/service/pro/sse/agent_chat_generation"
-	ChatQueryExtra = "FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
-	ModelListPath  = "/algo/api/v2/model/list"
-	UserPlanPath   = "/algo/api/v2/user/plan"
-	UserStatusPath = "/api/v3/user/status"
+	ChatPath            = "/algo/api/v2/service/pro/sse/agent_chat_generation"
+	ChatQueryExtra      = "FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
+	ModelListPath       = "/algo/api/v2/model/list"
+	UserPlanPath        = "/algo/api/v2/user/plan"
+	UserStatusPath      = "/api/v3/user/status"
+	JobTokenRefreshPath = "/api/v1/jobToken/refresh"
 )
+
+// ChatBaseCandidates returns the ordered inference host candidates.
+func ChatBaseCandidates() []string {
+	out := make([]string, 0, 3)
+	seen := make(map[string]struct{}, 3)
+	for _, item := range strings.Split(ChatBaseFallbacks, ",") {
+		host := strings.TrimSpace(item)
+		if host == "" {
+			continue
+		}
+		if _, ok := seen[host]; ok {
+			continue
+		}
+		seen[host] = struct{}{}
+		out = append(out, host)
+	}
+	if len(out) == 0 {
+		out = append(out, ChatBase)
+	}
+	return out
+}
 
 // Polling configuration (aligned with qodercli: 1s interval, 5 minute timeout).
 const (

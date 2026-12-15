@@ -106,11 +106,11 @@ func TestFetchQoderModelCatalog_BuildsModelsAndContracts(t *testing.T) {
 		t.Fatalf("qoder-new display name = %q, want %q", byID["qoder-new"].DisplayName, "Qoder New")
 	}
 
-	wantKnown := qoderModelContract{Source: "quota_free", IsReasoning: true, AliyunUserType: "personal_basic"}
+	wantKnown := qoderModelContract{Source: "quota_free", IsReasoning: true, AliyunUserType: "personal_basic", DisplayName: "Qwen3.7-Max"}
 	if got := catalog.Contracts["qwen3.7-max"]; got != wantKnown {
 		t.Fatalf("contract[qwen3.7-max] = %#v, want %#v", got, wantKnown)
 	}
-	wantNew := qoderModelContract{Source: "quota_paid", IsReasoning: false, AliyunUserType: "team_enterprise"}
+	wantNew := qoderModelContract{Source: "quota_paid", IsReasoning: false, AliyunUserType: "team_enterprise", DisplayName: "Qoder New"}
 	if got := catalog.Contracts["qoder-new"]; got != wantNew {
 		t.Fatalf("contract[qoder-new] = %#v, want %#v", got, wantNew)
 	}
@@ -1342,15 +1342,6 @@ func TestQoderExecutorExecute_NonStreamUsesStreamTransportSemantics(t *testing.T
 		requestCount++
 		switch requestCount {
 		case 1:
-			// Browser device token skips jobToken; first call is model list.
-			encodedResponse := customBase64Encode([]byte(`{"chat":[{"key":"qwen3.7-max","display_name":"Qwen3.7-Max"}]}`))
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader(`{"body":"` + encodedResponse + `"}`)),
-				Request:    req,
-			}, nil
-		case 2:
 			if got := req.Header.Get("Accept"); got != "text/event-stream" {
 				t.Fatalf("Accept = %q, want %q", got, "text/event-stream")
 			}
@@ -2296,7 +2287,7 @@ func TestQoderThinkingCleanerFlushesPartialOrphanCloserAtEOF(t *testing.T) {
 
 func TestQoderThinkingCleanerPreservesLeadingBacktick(t *testing.T) {
 	// glm legitimately starts visible content with a backtick when discussing
-	// markup (e.g. "` 字段" meaning "the ` field"). The orphan-backtick strip
+	// markup such as a lone backtick before a field name. The orphan-backtick strip
 	// was removed because it cleared the first chunk and let later closers leak.
 	cleaner := newQoderThinkingCleaner()
 	chunk, reasoning := cleaner.clean(qoderTestChunk("` 字段，空或不设置表示显示所有模型"))
@@ -2458,8 +2449,7 @@ func TestQoderThinkingCleanerWhitespaceOnlyFirstChunkDoesNotConsumeStrip(t *test
 }
 
 func TestQoderThinkingCleanerKeepsInlineBacktickThinkPair(t *testing.T) {
-	// Regression: an answer discussing the tag itself — "会过滤掉带
-	// `<think>...</think>` 标签的模型" — had its inline code stripped and the
+	// Regression: an answer discussing the tag itself had its inline code stripped and the
 	// inner content diverted to reasoning_content, leaving a stray backtick
 	// and a cut-off sentence that then repeated across turns.
 	text := "会过滤掉带 `<think>...\n</think>` 标签的模型（`codebuddy_ai_executor.go:409-413`）"

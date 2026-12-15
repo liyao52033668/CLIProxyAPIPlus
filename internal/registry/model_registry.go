@@ -106,6 +106,39 @@ type ModelInfo struct {
 	// weaker than PriceFactor == 0 and must not be used alone to decide a model
 	// is free of charge.
 	IsFree bool `json:"-"`
+
+	// QoderEnabled reflects the catalog's enable flag when the provider reports one.
+	QoderEnabled *bool `json:"-"`
+	// DisabledReason is the provider's reason text for a disabled model.
+	DisabledReason string `json:"-"`
+	// ContextWindows lists optional context window sizes published by the provider.
+	ContextWindows []int `json:"-"`
+	// ContextWindowLabels holds the matching labels for ContextWindows.
+	ContextWindowLabels []string `json:"-"`
+	// ContextWindowDefault is the default context window label.
+	ContextWindowDefault string `json:"-"`
+	// ReasoningEfforts lists the provider's supported reasoning effort levels.
+	ReasoningEfforts []string `json:"-"`
+	// ReasoningDefaultEffort is the provider's default reasoning effort level.
+	ReasoningDefaultEffort string `json:"-"`
+	// ReasoningCanDisable reports whether thinking can be explicitly disabled.
+	ReasoningCanDisable bool `json:"-"`
+	// PriceFactorPeak is the peak-time credit multiplier when published.
+	PriceFactorPeak *float64 `json:"-"`
+	// PriceFactorValley is the off-peak credit multiplier when published.
+	PriceFactorValley *float64 `json:"-"`
+	// OffPeakActive reports the provider's active promotion flag.
+	OffPeakActive bool `json:"-"`
+	// OffPeakWindowStart, OffPeakWindowEnd, OffPeakTimezone describe the off-peak window.
+	OffPeakWindowStart string `json:"-"`
+	OffPeakWindowEnd   string `json:"-"`
+	OffPeakTimezone    string `json:"-"`
+	// OffPeakDescription is the human-readable promotion description.
+	OffPeakDescription string `json:"-"`
+	// SupportsVision reports whether the model accepts image input.
+	SupportsVision bool `json:"-"`
+	// SupportsToolCalls reports whether the model supports tool calling.
+	SupportsToolCalls bool `json:"-"`
 }
 
 // ModelConfig holds optional runtime overrides for a model definition.
@@ -152,6 +185,9 @@ type ThinkingSupport struct {
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
+	// Modes declares client work modes (e.g. "persistent", "ultra"), not ordered
+	// reasoning effort levels.
+	Modes []string `json:"modes,omitempty" yaml:"modes,omitempty"`
 }
 
 // ModelRegistration tracks a model's availability
@@ -762,6 +798,9 @@ func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider stri
 	}
 }
 
+// CloneModelInfo returns an independent copy suitable for provider catalogs.
+func CloneModelInfo(model *ModelInfo) *ModelInfo { return cloneModelInfo(model) }
+
 func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	if model == nil {
 		return nil
@@ -773,22 +812,57 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	if len(model.SupportedParameters) > 0 {
 		copyModel.SupportedParameters = append([]string(nil), model.SupportedParameters...)
 	}
+	if len(model.SupportedEndpoints) > 0 {
+		copyModel.SupportedEndpoints = append([]string(nil), model.SupportedEndpoints...)
+	}
 	if len(model.SupportedInputModalities) > 0 {
 		copyModel.SupportedInputModalities = append([]string(nil), model.SupportedInputModalities...)
 	}
 	if len(model.SupportedOutputModalities) > 0 {
 		copyModel.SupportedOutputModalities = append([]string(nil), model.SupportedOutputModalities...)
 	}
+	if model.NativeCapabilities != nil {
+		copyCaps := *model.NativeCapabilities
+		if model.NativeCapabilities.WebSearch != nil {
+			webSearch := *model.NativeCapabilities.WebSearch
+			copyCaps.WebSearch = &webSearch
+		}
+		copyModel.NativeCapabilities = &copyCaps
+	}
 	if model.Thinking != nil {
 		copyThinking := *model.Thinking
 		if len(model.Thinking.Levels) > 0 {
 			copyThinking.Levels = append([]string(nil), model.Thinking.Levels...)
+		}
+		if len(model.Thinking.Modes) > 0 {
+			copyThinking.Modes = append([]string(nil), model.Thinking.Modes...)
 		}
 		copyModel.Thinking = &copyThinking
 	}
 	if model.PriceFactor != nil {
 		copyPriceFactor := *model.PriceFactor
 		copyModel.PriceFactor = &copyPriceFactor
+	}
+	if model.QoderEnabled != nil {
+		copyEnabled := *model.QoderEnabled
+		copyModel.QoderEnabled = &copyEnabled
+	}
+	if len(model.ContextWindows) > 0 {
+		copyModel.ContextWindows = append([]int(nil), model.ContextWindows...)
+	}
+	if len(model.ContextWindowLabels) > 0 {
+		copyModel.ContextWindowLabels = append([]string(nil), model.ContextWindowLabels...)
+	}
+	if len(model.ReasoningEfforts) > 0 {
+		copyModel.ReasoningEfforts = append([]string(nil), model.ReasoningEfforts...)
+	}
+	if model.PriceFactorPeak != nil {
+		copyPeak := *model.PriceFactorPeak
+		copyModel.PriceFactorPeak = &copyPeak
+	}
+	if model.PriceFactorValley != nil {
+		copyValley := *model.PriceFactorValley
+		copyModel.PriceFactorValley = &copyValley
 	}
 	if model.Config != nil {
 		copyConfig := *model.Config
@@ -1276,6 +1350,8 @@ func cloneModelMapValue(value any) any {
 		return copySlice
 	case []string:
 		return append([]string(nil), typed...)
+	case []int:
+		return append([]int(nil), typed...)
 	default:
 		return value
 	}
@@ -1582,7 +1658,68 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 			result["supported_parameters"] = append([]string(nil), model.SupportedParameters...)
 		}
 		if len(model.SupportedEndpoints) > 0 {
-			result["supported_endpoints"] = model.SupportedEndpoints
+			result["supported_endpoints"] = append([]string(nil), model.SupportedEndpoints...)
+		}
+		if model.QoderEnabled != nil {
+			result["enabled"] = *model.QoderEnabled
+		}
+		if model.DisabledReason != "" {
+			result["disabled_reason"] = model.DisabledReason
+		}
+		if len(model.ContextWindows) > 0 {
+			result["context_windows"] = append([]int(nil), model.ContextWindows...)
+			if len(model.ContextWindowLabels) > 0 {
+				result["context_window_labels"] = append([]string(nil), model.ContextWindowLabels...)
+			}
+			if model.ContextWindowDefault != "" {
+				result["context_window_default"] = model.ContextWindowDefault
+			}
+		}
+		if len(model.ReasoningEfforts) > 0 {
+			result["reasoning_efforts"] = append([]string(nil), model.ReasoningEfforts...)
+			if model.ReasoningDefaultEffort != "" {
+				result["reasoning_default_effort"] = model.ReasoningDefaultEffort
+			}
+		}
+		if model.ReasoningCanDisable {
+			result["reasoning_can_disable"] = true
+		}
+		if model.PriceFactor != nil {
+			result["price_factor"] = *model.PriceFactor
+		}
+		if model.PriceFactorPeak != nil {
+			result["price_factor_peak"] = *model.PriceFactorPeak
+		}
+		if model.PriceFactorValley != nil {
+			result["price_factor_valley"] = *model.PriceFactorValley
+		}
+		if model.PriceFactorPeak != nil || (model.OffPeakWindowStart != "" && model.OffPeakWindowEnd != "") || model.OffPeakTimezone != "" || model.OffPeakDescription != "" {
+			result["off_peak_active_now"] = model.OffPeakActive
+			if model.OffPeakWindowStart != "" && model.OffPeakWindowEnd != "" {
+				result["off_peak_window"] = model.OffPeakWindowStart + "-" + model.OffPeakWindowEnd
+			}
+			if model.OffPeakTimezone != "" {
+				result["off_peak_timezone"] = model.OffPeakTimezone
+			}
+			if model.OffPeakDescription != "" {
+				result["off_peak_description"] = model.OffPeakDescription
+			}
+		}
+		if strings.EqualFold(model.Type, "qoder") {
+			vision := model.SupportsVision
+			toolCalls := model.SupportsToolCalls
+			reasoning := model.ReasoningCanDisable || len(model.ReasoningEfforts) > 0
+			result["supports_vision"] = vision
+			result["supports_images"] = vision
+			result["supports_tool_calls"] = toolCalls
+			result["supports_reasoning"] = reasoning
+			result["input_modalities"] = inputModalities(vision)
+			result["output_modalities"] = []string{"text"}
+			result["capabilities"] = map[string]any{
+				"vision":     vision,
+				"tool_calls": toolCalls,
+				"reasoning":  reasoning,
+			}
 		}
 		return result
 
@@ -2163,4 +2300,11 @@ func (r *ModelRegistry) LookupMetadataModelID(clientID, modelID string) string {
 		return strings.TrimSpace(reg.Info.MetadataModelID)
 	}
 	return ""
+}
+
+func inputModalities(vision bool) []string {
+	if vision {
+		return []string{"text", "image"}
+	}
+	return []string{"text"}
 }

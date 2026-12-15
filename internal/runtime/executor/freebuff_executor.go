@@ -49,6 +49,13 @@ const (
 	// trigger an ad refresh to extend the session. The reference implementation
 	// uses 120 seconds.
 	freebuffAdRefreshThreshold = 120 * time.Second
+
+	// Waiting-room polling mirrors the reference client: poll between 1s and
+	// 5s based on the upstream estimatedWaitMs, and give up after 15s.
+	freebuffQueuedPollMin     = time.Second
+	freebuffQueuedPollMax     = 5 * time.Second
+	freebuffQueuedPollDefault = 5 * time.Second
+	freebuffQueuedWaitTotal   = 15 * time.Second
 )
 
 type FreebuffExecutor struct {
@@ -75,6 +82,9 @@ type freebuffSession struct {
 	instanceID     string
 	expiresAt      time.Time
 	requestedModel string
+	position       int
+	queueDepth     int
+	estimatedWait  time.Duration
 }
 
 type freebuffRun struct {
@@ -140,13 +150,6 @@ func (e *FreebuffExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	reporter := helps.NewUsageReporter(ctx, e.Identifier(), model, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
-	state, stateKey, stateErr := e.acquireCredentialState(ctx, auth)
-	if stateErr != nil {
-		err = stateErr
-		return resp, err
-	}
-	defer e.releaseCredentialState(stateKey, state, true)
-
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai")
 	baseTranslated := sdktranslator.TranslateRequest(from, to, model, bytes.Clone(req.Payload), true)
@@ -154,6 +157,17 @@ func (e *FreebuffExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	if err != nil {
 		return resp, err
 	}
+	if !json.Valid(baseTranslated) {
+		err = statusErr{code: http.StatusBadRequest, msg: "freebuff: invalid request payload"}
+		return resp, err
+	}
+
+	state, stateKey, stateErr := e.acquireCredentialState(ctx, auth)
+	if stateErr != nil {
+		err = stateErr
+		return resp, err
+	}
+	defer e.releaseCredentialState(stateKey, state, true)
 	var (
 		session    *freebuffSession
 		run        *freebuffRun
@@ -168,18 +182,32 @@ func (e *FreebuffExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 		if httpResp.StatusCode >= 200 && httpResp.StatusCode < 300 {
 			break
 		}
-		body, _ := readFreebuffBody(httpResp.Body, freebuffMaxErrorBody)
-		_ = httpResp.Body.Close()
+		body, readErr := helps.FreebuffReadResponseBody(httpResp, freebuffMaxErrorBody)
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("freebuff executor: response body close error: %v", errClose)
+		}
+		if readErr != nil {
+			decodeErr := statusErr{code: http.StatusBadGateway, msg: fmt.Sprintf("freebuff: failed to read chat error body: %v", readErr)}
+			e.finishRunDetached(ctx, auth, run, "failed", "", decodeErr)
+			return resp, decodeErr
+		}
 		upstreamErr := freebuffHTTPError(httpResp.StatusCode, body, retryAfter(httpResp.Header), freebuffAPIKey(auth))
 		e.finishRunDetached(ctx, auth, run, "failed", "", upstreamErr)
-		if attempt == 0 && isFreebuffEndingSessionError(httpResp.StatusCode, body) {
+		if attempt == 0 && (isFreebuffEndingSessionError(httpResp.StatusCode, body) || isFreebuffMissingRunError(httpResp.StatusCode, body)) {
+			if isFreebuffMissingRunError(httpResp.StatusCode, body) {
+				log.Debugf("freebuff executor: run %s is no longer valid; re-admitting", run.id)
+			}
 			e.invalidateSession(state)
 			continue
 		}
 		err = upstreamErr
 		return resp, err
 	}
-	defer httpResp.Body.Close()
+	defer func() {
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("freebuff executor: response body close error: %v", errClose)
+		}
+	}()
 	defer e.startSessionHeartbeat(ctx, auth, state, freebuffSessionModel(session, model), session.instanceID)()
 	finished := false
 	finish := func(status string, completionID string, finishErr error) {
@@ -239,11 +267,6 @@ func (e *FreebuffExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 	}
 	reporter := helps.NewUsageReporter(ctx, e.Identifier(), model, auth)
 	defer reporter.TrackFailure(ctx, &err)
-	state, stateKey, stateErr := e.acquireCredentialState(ctx, auth)
-	if stateErr != nil {
-		err = stateErr
-		return nil, err
-	}
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai")
 	baseTranslated := sdktranslator.TranslateRequest(from, to, model, bytes.Clone(req.Payload), true)
@@ -251,6 +274,22 @@ func (e *FreebuffExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 	if err != nil {
 		return nil, err
 	}
+	if !json.Valid(baseTranslated) {
+		err = statusErr{code: http.StatusBadRequest, msg: "freebuff: invalid request payload"}
+		return nil, err
+	}
+
+	state, stateKey, stateErr := e.acquireCredentialState(ctx, auth)
+	if stateErr != nil {
+		err = stateErr
+		return nil, err
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			e.releaseCredentialState(stateKey, state, true)
+		}
+	}()
 	var (
 		session    *freebuffSession
 		run        *freebuffRun
@@ -260,29 +299,43 @@ func (e *FreebuffExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 	for attempt := 0; ; attempt++ {
 		session, run, translated, httpResp, err = e.openChat(ctx, auth, state, model, agentID, baseTranslated)
 		if err != nil {
-			e.releaseCredentialState(stateKey, state, true)
 			return nil, err
 		}
 		if httpResp.StatusCode >= 200 && httpResp.StatusCode < 300 {
 			break
 		}
-		body, _ := readFreebuffBody(httpResp.Body, freebuffMaxErrorBody)
-		_ = httpResp.Body.Close()
+		body, readErr := helps.FreebuffReadResponseBody(httpResp, freebuffMaxErrorBody)
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("freebuff executor: response body close error: %v", errClose)
+		}
+		if readErr != nil {
+			decodeErr := statusErr{code: http.StatusBadGateway, msg: fmt.Sprintf("freebuff: failed to read chat error body: %v", readErr)}
+			e.finishRunDetached(ctx, auth, run, "failed", "", decodeErr)
+			return nil, decodeErr
+		}
 		upstreamErr := freebuffHTTPError(httpResp.StatusCode, body, retryAfter(httpResp.Header), freebuffAPIKey(auth))
 		e.finishRunDetached(ctx, auth, run, "failed", "", upstreamErr)
-		if attempt == 0 && isFreebuffEndingSessionError(httpResp.StatusCode, body) {
+		if attempt == 0 && (isFreebuffEndingSessionError(httpResp.StatusCode, body) || isFreebuffMissingRunError(httpResp.StatusCode, body)) {
+			if isFreebuffMissingRunError(httpResp.StatusCode, body) {
+				log.Debugf("freebuff executor: run %s is no longer valid; re-admitting", run.id)
+			}
 			e.invalidateSession(state)
 			continue
 		}
-		e.releaseCredentialState(stateKey, state, true)
-		return nil, upstreamErr
+		err = upstreamErr
+		return nil, err
 	}
 
 	out := make(chan cliproxyexecutor.StreamChunk)
+	handedOff = true
 	go func() {
 		defer close(out)
 		defer e.releaseCredentialState(stateKey, state, true)
-		defer httpResp.Body.Close()
+		defer func() {
+			if errClose := httpResp.Body.Close(); errClose != nil {
+				log.Errorf("freebuff executor: response body close error: %v", errClose)
+			}
+		}()
 		defer e.startSessionHeartbeat(ctx, auth, state, freebuffSessionModel(session, model), session.instanceID)()
 		completed := false
 		var lastID string
@@ -460,11 +513,7 @@ func isFreebuffProviderAlias(model string) bool {
 }
 
 func freebuffModelShortName(model string) string {
-	model = strings.ToLower(strings.TrimSpace(model))
-	if i := strings.LastIndex(model, "/"); i >= 0 {
-		return model[i+1:]
-	}
-	return model
+	return helps.FreebuffModelShortName(model)
 }
 
 func lookupFreebuffBuiltin(model string) (string, string) {
@@ -601,7 +650,7 @@ func (e *FreebuffExecutor) openChat(ctx context.Context, auth *cliproxyauth.Auth
 		e.finishRunDetached(ctx, auth, run, "failed", "", err)
 		return nil, nil, nil, nil, err
 	}
-	resp, err := e.chat(ctx, auth, payload)
+	resp, err := e.chat(ctx, auth, payload, sessionModel, session.instanceID)
 	if err != nil {
 		status := "failed"
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -656,7 +705,8 @@ func (e *FreebuffExecutor) waitForSession(ctx context.Context, auth *cliproxyaut
 		defer cancelCleanup()
 		_, _, _ = e.sessionRequest(cleanupCtx, auth, http.MethodDelete, model, cleanupInstanceID)
 	}()
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(freebuffQueuedWaitTotal)
+	wait := freebuffQueuedPollMin
 	for {
 		current, status, err := e.sessionRequest(ctx, auth, http.MethodGet, model, instanceID)
 		if err != nil {
@@ -674,11 +724,13 @@ func (e *FreebuffExecutor) waitForSession(ctx context.Context, auth *cliproxyaut
 		if status != "queued" {
 			return nil, statusErr{code: http.StatusBadGateway, msg: "freebuff: unexpected session queue status"}
 		}
+		// The upstream reports an estimated wait per queued poll; honour it
+		// within the 1s..5s window instead of hammering the endpoint.
+		wait = freebuffQueuedPollDelay(current.estimatedWait)
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return nil, statusErr{code: http.StatusTooManyRequests, msg: "freebuff: session queued"}
+			return nil, statusErr{code: http.StatusTooManyRequests, msg: freebuffQueueMessage("session queued", current), retryAfter: freebuffRetryAfterPtr(wait)}
 		}
-		wait := 250 * time.Millisecond
 		if wait > remaining {
 			wait = remaining
 		}
@@ -690,6 +742,40 @@ func (e *FreebuffExecutor) waitForSession(ctx context.Context, auth *cliproxyaut
 		case <-timer.C:
 		}
 	}
+}
+
+// freebuffQueuedPollDelay clamps the upstream estimated wait to the reference
+// client's polling window. Zero or missing estimates use the default.
+func freebuffQueuedPollDelay(estimated time.Duration) time.Duration {
+	if estimated <= 0 {
+		return freebuffQueuedPollDefault
+	}
+	if estimated < freebuffQueuedPollMin {
+		return freebuffQueuedPollMin
+	}
+	if estimated > freebuffQueuedPollMax {
+		return freebuffQueuedPollMax
+	}
+	return estimated
+}
+
+// freebuffQueueMessage includes the queue position when upstream reported it.
+func freebuffQueueMessage(prefix string, session *freebuffSession) string {
+	if session == nil || session.position <= 0 {
+		return "freebuff: " + prefix
+	}
+	message := fmt.Sprintf("freebuff: %s (position %d/%d)", prefix, session.position, session.queueDepth)
+	if session.estimatedWait > 0 {
+		message += fmt.Sprintf(", retry in about %s", session.estimatedWait.Round(time.Second))
+	}
+	return message
+}
+
+func freebuffRetryAfterPtr(delay time.Duration) *time.Duration {
+	if delay <= 0 {
+		return nil
+	}
+	return &delay
 }
 
 func (e *FreebuffExecutor) runSessionHeartbeat(
@@ -814,8 +900,15 @@ func (e *FreebuffExecutor) doSessionRequest(ctx context.Context, auth *cliproxya
 	if err != nil {
 		return nil, "", err
 	}
-	defer resp.Body.Close()
-	body, _ := readFreebuffBody(resp.Body, freebuffMaxErrorBody)
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("freebuff executor: session response body close error: %v", errClose)
+		}
+	}()
+	body, readErr := helps.FreebuffReadResponseBody(resp, freebuffMaxErrorBody)
+	if readErr != nil {
+		return nil, "", statusErr{code: http.StatusBadGateway, msg: fmt.Sprintf("freebuff: failed to read session response: %v", readErr)}
+	}
 	if method == http.MethodDelete && (resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK) {
 		return &freebuffSession{}, "ended", nil
 	}
@@ -838,15 +931,21 @@ func (e *FreebuffExecutor) doSessionRequest(ctx context.Context, auth *cliproxya
 		status = stringValue(raw, "state")
 	}
 	session := &freebuffSession{
-		model:      firstString(raw, "model", "requestedModel"),
-		instanceID: firstString(raw, "instanceId", "instance_id"),
-		expiresAt:  parseExpiry(raw),
+		model:         firstString(raw, "model", "requestedModel"),
+		instanceID:    firstString(raw, "instanceId", "instance_id"),
+		expiresAt:     parseExpiry(raw),
+		position:      intValue(raw["position"]),
+		queueDepth:    intValue(raw["queueDepth"]),
+		estimatedWait: time.Duration(intValue(raw["estimatedWaitMs"])) * time.Millisecond,
 	}
 	if session.model == "" {
 		session.model = model
 	}
 	if status == "rate_limited" || status == "spend_limited" || status == "ip_capped" {
 		return nil, status, statusErr{code: http.StatusTooManyRequests, msg: freebuffErrorMessage(body, freebuffAPIKey(auth)), retryAfter: retryAfterFromJSON(raw)}
+	}
+	if status == "waiting_room_queued" {
+		return nil, status, statusErr{code: http.StatusTooManyRequests, msg: freebuffQueueMessage("waiting room queued", session), retryAfter: retryAfterFromJSON(raw)}
 	}
 	if status == "country_blocked" || status == "banned" {
 		return nil, status, statusErr{code: http.StatusForbidden, msg: freebuffErrorMessage(body, freebuffAPIKey(auth))}
@@ -856,6 +955,9 @@ func (e *FreebuffExecutor) doSessionRequest(ctx context.Context, auth *cliproxya
 	}
 	if status == "premium_slot_taken" || status == "session_limit_reached" {
 		return nil, status, statusErr{code: http.StatusConflict, msg: freebuffErrorMessage(body, freebuffAPIKey(auth)), retryAfter: retryAfterFromJSON(raw)}
+	}
+	if status == "disabled" {
+		return nil, status, statusErr{code: http.StatusForbidden, msg: "freebuff: free session disabled for this account"}
 	}
 	switch status {
 	case "active", "queued", "none", "ended", "superseded", "model_locked":
@@ -955,7 +1057,7 @@ func freebuffCleanupContext(parent context.Context) (context.Context, context.Ca
 	return context.WithTimeout(context.WithoutCancel(parent), freebuffCleanupTimeout)
 }
 
-func (e *FreebuffExecutor) chat(ctx context.Context, auth *cliproxyauth.Auth, payload []byte) (*http.Response, error) {
+func (e *FreebuffExecutor) chat(ctx context.Context, auth *cliproxyauth.Auth, payload []byte, model, instanceID string) (*http.Response, error) {
 	url := e.baseURL(auth) + "/api/v1/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
@@ -964,9 +1066,37 @@ func (e *FreebuffExecutor) chat(ctx context.Context, auth *cliproxyauth.Auth, pa
 	util.ApplyCustomHeadersFromAttrs(req, freebuffAttrs(auth))
 	req.Header.Set("Authorization", "Bearer "+freebuffAPIKey(auth))
 	req.Header.Set("Content-Type", "application/json")
+	// Let FreebuffResponseReader handle gzip headers before handing off the stream.
+	req.Header.Set("Accept-Encoding", "gzip")
 	req.Header.Set("Accept", "*/*")
+	if model != "" {
+		req.Header.Set("x-freebuff-model", model)
+	}
+	if instanceID != "" {
+		req.Header.Set("x-freebuff-instance-id", instanceID)
+	}
+	req.Header.Set("x-freebuff-multi-session", "1")
+	// The official CLI surfaces the SSE recovery capability on chat traffic;
+	// earlier client versions are rejected with freebuff_update_required.
+	req.Header.Set("x-freebuff-sse-gzip-recovery", "1")
 	req.Header.Set("User-Agent", freebuffChatUserAgent)
-	return helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0).Do(req)
+	resp, err := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	reader, readerErr := helps.FreebuffResponseReader(resp)
+	if readerErr != nil {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("freebuff executor: chat response body close error: %v", errClose)
+		}
+		return nil, statusErr{code: http.StatusBadGateway, msg: fmt.Sprintf("freebuff: failed to decode gzip response: %v", readerErr)}
+	}
+	if reader != nil && reader != resp.Body {
+		resp.Body = reader
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Del("Content-Length")
+	}
+	return resp, nil
 }
 
 func (e *FreebuffExecutor) postJSON(ctx context.Context, auth *cliproxyauth.Auth, path string, payload []byte) ([]byte, int, error) {
@@ -983,17 +1113,17 @@ func (e *FreebuffExecutor) postJSON(ctx context.Context, auth *cliproxyauth.Auth
 	if err != nil {
 		return nil, 0, err
 	}
-	defer resp.Body.Close()
-	body, readErr := readFreebuffBody(resp.Body, freebuffMaxErrorBody)
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("freebuff executor: postJSON response body close error: %v", errClose)
+		}
+	}()
+	body, readErr := helps.FreebuffReadResponseBody(resp, freebuffMaxErrorBody)
 	return body, resp.StatusCode, readErr
 }
 
 func readFreebuffBody(r io.Reader, limit int64) ([]byte, error) {
-	body, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if int64(len(body)) > limit {
-		body = append(body[:limit], []byte("...[truncated]")...)
-	}
-	return body, err
+	return helps.FreebuffReadBody(r, limit)
 }
 
 func (e *FreebuffExecutor) baseURL(auth *cliproxyauth.Auth) string {
@@ -1079,10 +1209,16 @@ func freebuffAttrs(auth *cliproxyauth.Auth) map[string]string {
 }
 
 func buildFreebuffPayload(input []byte, model, runID, instanceID, clientID string) ([]byte, error) {
+	decoder := json.NewDecoder(bytes.NewReader(input))
+	decoder.UseNumber()
 	var payload map[string]any
-	if err := json.Unmarshal(input, &payload); err != nil {
+	if err := decoder.Decode(&payload); err != nil {
 		return nil, fmt.Errorf("freebuff: invalid translated request: %w", err)
 	}
+	if payload == nil {
+		return nil, errors.New("freebuff: invalid translated request: payload must be a JSON object")
+	}
+	helps.FreebuffNormalizeRequestPayloadMap(payload, model)
 	delete(payload, "runId")
 	delete(payload, "cost_mode")
 	payload["model"] = model
@@ -1100,7 +1236,13 @@ func buildFreebuffPayload(input []byte, model, runID, instanceID, clientID strin
 		"cost_mode":            "free",
 	}
 	ensureBuffyMarker(&payload)
-	return json.Marshal(payload)
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(payload); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSpace(buf.Bytes()), nil
 }
 
 func ensureBuffyMarker(payload *map[string]any) {
@@ -1514,7 +1656,14 @@ func freebuffHTTPError(code int, body []byte, retry *time.Duration, secrets ...s
 			retryAfter: retry,
 		}}
 	}
-	return statusErr{code: code, msg: freebuffErrorMessage(body, secrets...), retryAfter: retry}
+	err := statusErr{code: code, msg: freebuffErrorMessage(body, secrets...), retryAfter: retry}
+	// An account suspension is terminal for the credential: the token keeps
+	// authenticating while inference stays refused, so disable it rather than
+	// cooling down and retrying forever.
+	if code == http.StatusForbidden && freebuffErrorCode(body) == "account_suspended" {
+		err.tosViolation = true
+	}
+	return err
 }
 
 type freebuffRequestError struct {
@@ -1616,6 +1765,19 @@ func isFreebuffEndingSessionError(status int, body []byte) bool {
 	default:
 		return false
 	}
+}
+
+// isFreebuffMissingRunError reports a chat rejection caused by the upstream
+// no longer recognising the STARTed run (expired, finished or unknown). The
+// request can be replayed once after re-admitting a session and run.
+func isFreebuffMissingRunError(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusNotFound {
+		return false
+	}
+	message := strings.ToLower(string(body))
+	return strings.Contains(message, "runid not found") ||
+		strings.Contains(message, "runid not running") ||
+		strings.Contains(message, "run not found")
 }
 
 func validFreebuffErrorCode(value string) bool {

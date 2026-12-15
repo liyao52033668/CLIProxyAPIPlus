@@ -17,6 +17,7 @@ import (
 // It intentionally mirrors helps.UpstreamStatusError so auth conductor can
 // inspect StatusCode()/RetryAfter() uniformly for both types.
 type statusErr struct {
+	upstreamDetail     string // Structured upstream detail for internal classification only.
 	code               int
 	msg                string
 	retryAfter         *time.Duration
@@ -29,6 +30,10 @@ type statusErr struct {
 	// such as an upstream that returned HTTP 200 with no generated output. The
 	// conductor rotates the credential for this request but must not cool it.
 	transientTransport bool
+	// requestScoped marks deterministic request faults (bad request shape,
+	// model resolution, content policy) that must not rotate credentials or
+	// cool the credential down.
+	requestScoped bool
 }
 
 func (e statusErr) Error() string {
@@ -40,6 +45,28 @@ func (e statusErr) Error() string {
 
 func (e statusErr) StatusCode() int            { return e.code }
 func (e statusErr) RetryAfter() *time.Duration { return e.retryAfter }
+
+// Headers exposes a Retry-After header when a retry hint is present so the
+// HTTP error response carries the same hint as the conductor cooldown.
+func (e statusErr) Headers() http.Header {
+	if e.retryAfter == nil {
+		return nil
+	}
+	var seconds int64
+	if *e.retryAfter > 0 {
+		seconds = int64(math.Ceil(e.retryAfter.Seconds()))
+		if seconds < 1 {
+			seconds = 1
+		}
+	}
+	headers := http.Header{}
+	headers.Set("Retry-After", strconv.FormatInt(seconds, 10))
+	return headers
+}
+
+// IsRequestScoped reports whether the failure is tied to the current request
+// rather than the selected credential.
+func (e statusErr) IsRequestScoped() bool { return e.requestScoped }
 
 // IsTransientTransport reports whether the failure must skip credential
 // cooldown while still allowing rotation and cross-provider failover.

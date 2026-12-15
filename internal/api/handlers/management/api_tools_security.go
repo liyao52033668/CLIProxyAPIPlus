@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 )
@@ -85,6 +87,9 @@ var apiCallTokenHostsByProvider = map[string]map[string]struct{}{
 	"lobsterai": {
 		"lobsterai-server.youdao.com": {},
 	},
+	"qwenwork": {
+		"gateway.qwenwork.cn": {},
+	},
 }
 
 func (h *Handler) apiCallDNSResolver() apiCallResolver {
@@ -95,32 +100,36 @@ func (h *Handler) apiCallDNSResolver() apiCallResolver {
 }
 
 func validateAPICallURL(ctx context.Context, target *url.URL, resolver apiCallResolver) error {
+	_, errValidate := validateAPICallURLAndResolve(ctx, target, resolver)
+	return errValidate
+}
+
+func validateAPICallURLAndResolve(ctx context.Context, target *url.URL, resolver apiCallResolver) ([]net.IPAddr, error) {
 	if target == nil {
-		return errors.New("target URL is nil")
+		return nil, errors.New("target URL is nil")
 	}
 	if !strings.EqualFold(strings.TrimSpace(target.Scheme), "https") {
-		return errors.New("target URL must use HTTPS")
+		return nil, errors.New("target URL must use HTTPS")
 	}
 	if target.User != nil {
-		return errors.New("target URL userinfo is not allowed")
+		return nil, errors.New("target URL userinfo is not allowed")
 	}
 
 	hostname := canonicalAPICallHostname(target.Hostname())
 	if hostname == "" || strings.Contains(hostname, "%") {
-		return errors.New("target URL hostname is invalid")
+		return nil, errors.New("target URL hostname is invalid")
 	}
 	if hostname == "localhost" || strings.HasSuffix(hostname, ".localhost") {
-		return errors.New("localhost targets are not allowed")
+		return nil, errors.New("localhost targets are not allowed")
 	}
 	if port := target.Port(); port != "" {
 		portNumber, errPort := strconv.Atoi(port)
 		if errPort != nil || portNumber < 1 || portNumber > 65535 {
-			return errors.New("target URL port is invalid")
+			return nil, errors.New("target URL port is invalid")
 		}
 	}
 
-	_, errResolve := resolvePublicAPICallIPs(ctx, hostname, resolver)
-	return errResolve
+	return resolvePublicAPICallIPs(ctx, hostname, resolver)
 }
 
 func resolvePublicAPICallIPs(ctx context.Context, hostname string, resolver apiCallResolver) ([]net.IPAddr, error) {
@@ -248,20 +257,102 @@ func newAPICallRedirectPolicy(initialURL *url.URL, tokenInjected bool, resolver 
 	}
 }
 
+type apiCallPinnedAddrsKey struct{}
+
+type apiCallPinnedTarget struct {
+	hostname string
+	ips      []net.IPAddr
+}
+
 type securedAPICallTransport struct {
-	base     http.RoundTripper
-	resolver apiCallResolver
+	base       http.RoundTripper
+	resolver   apiCallResolver
+	proxied    bool
+	pinOnce    sync.Once
+	pinnedBase http.RoundTripper
+}
+
+func newSecuredAPICallTransport(base http.RoundTripper, resolver apiCallResolver, proxied bool) *securedAPICallTransport {
+	return &securedAPICallTransport{
+		base:     base,
+		resolver: resolver,
+		proxied:  proxied,
+	}
+}
+
+func (t *securedAPICallTransport) transportForRoundTrip() http.RoundTripper {
+	if t.proxied {
+		return t.base
+	}
+	t.pinOnce.Do(func() {
+		baseTransport, ok := t.base.(*http.Transport)
+		if !ok || baseTransport == nil || baseTransport.Proxy != nil {
+			t.pinnedBase = t.base
+			return
+		}
+		cloned := baseTransport.Clone()
+		baseDial := cloned.DialContext
+		if baseDial == nil {
+			dialer := &net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}
+			baseDial = dialer.DialContext
+		}
+		cloned.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, errSplit := net.SplitHostPort(addr)
+			if errSplit != nil {
+				return nil, fmt.Errorf("invalid dial address: %w", errSplit)
+			}
+			pinned, okPinned := ctx.Value(apiCallPinnedAddrsKey{}).(apiCallPinnedTarget)
+			if !okPinned || canonicalAPICallHostname(host) != pinned.hostname || len(pinned.ips) == 0 {
+				return nil, errors.New("refusing to dial unvalidated host")
+			}
+			var lastErr error
+			for _, ipAddr := range pinned.ips {
+				if ipAddr.IP == nil || isDeniedAPICallIP(ipAddr.IP) {
+					continue
+				}
+				dialHost := ipAddr.IP.String()
+				if ipAddr.Zone != "" {
+					dialHost += "%" + ipAddr.Zone
+				}
+				conn, errDial := baseDial(ctx, network, net.JoinHostPort(dialHost, port))
+				if errDial == nil {
+					return conn, nil
+				}
+				lastErr = errDial
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, errors.New("no validated public IP address available to dial")
+		}
+		t.pinnedBase = cloned
+	})
+	return t.pinnedBase
 }
 
 func (t *securedAPICallTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		return nil, errors.New("api call request URL is invalid")
 	}
-	if errValidate := validateAPICallURL(req.Context(), req.URL, t.resolver); errValidate != nil {
+	ips, errValidate := validateAPICallURLAndResolve(req.Context(), req.URL, t.resolver)
+	if errValidate != nil {
 		return nil, fmt.Errorf("api call target is not allowed: %w", errValidate)
 	}
 	if t.base == nil {
 		return nil, errors.New("api call transport is unavailable")
 	}
-	return t.base.RoundTrip(req)
+	tr := t.transportForRoundTrip()
+	if !t.proxied {
+		if _, ok := tr.(*http.Transport); ok {
+			pinned := apiCallPinnedTarget{
+				hostname: canonicalAPICallHostname(req.URL.Hostname()),
+				ips:      ips,
+			}
+			req = req.Clone(context.WithValue(req.Context(), apiCallPinnedAddrsKey{}, pinned))
+		}
+	}
+	return tr.RoundTrip(req)
 }

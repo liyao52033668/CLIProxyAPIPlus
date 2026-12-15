@@ -510,6 +510,11 @@ func ConvertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
 				if namespaceName := strings.TrimSpace(item.Get("namespace").String()); namespaceName != "" {
 					// Rebuild the qualified name emitted by the previous Responses turn.
 					name = qualifyResponsesNamespaceToolName(namespaceName, name)
+				} else if d, ok := uniqueNamespaceChildWinner(winners, name); ok {
+					// Repair historical tool calls missing namespace (e.g. bare "exec"
+					// when "functions__exec" is the sole declared namespace child) so
+					// Claude sees the declared qualified name.
+					name = d.name
 				}
 				isCustomToolCall := typ == "custom_tool_call"
 
@@ -922,7 +927,8 @@ func appendResponsesToolDescriptors(descriptors []responsesToolDescriptor, tools
 			case "", "function":
 				appendDescriptor(child, qualifiedName, childName, namespaceName, "function", false)
 			case "custom":
-				if !isOpenAIResponsesApplyPatchCustomTool("custom", child) {
+				// A namespace scopes the child independently of the top-level built-in.
+				if namespaceName != "" || !isOpenAIResponsesApplyPatchCustomTool("custom", child) {
 					appendDescriptor(child, qualifiedName, childName, namespaceName, "custom", false)
 				}
 			}
@@ -1000,6 +1006,33 @@ func responsesToolWinners(root gjson.Result, toolSearch bool) map[string]respons
 	return responsesToolWinnersFromDescriptors(responsesToolDescriptors(root, toolSearch))
 }
 
+// uniqueNamespaceChildWinner resolves an unqualified tool name (e.g. "exec")
+// to its sole winning namespace descriptor (e.g. "functions__exec") when no
+// winning tool already owns name directly and exactly one winning namespace
+// child has childName == name.
+func uniqueNamespaceChildWinner(winners map[string]responsesToolDescriptor, name string) (responsesToolDescriptor, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return responsesToolDescriptor{}, false
+	}
+	if _, exists := winners[name]; exists {
+		return responsesToolDescriptor{}, false
+	}
+	var match responsesToolDescriptor
+	found := false
+	for _, d := range winners {
+		if d.direct || d.childName != name {
+			continue
+		}
+		if found {
+			return responsesToolDescriptor{}, false
+		}
+		match = d
+		found = true
+	}
+	return match, found
+}
+
 func responsesToolNameMapFromDescriptors(descriptors []responsesToolDescriptor, winners map[string]responsesToolDescriptor, acceptedToolNames map[string]struct{}) map[string]string {
 	toolNameMap := map[string]string{}
 
@@ -1053,6 +1086,14 @@ func responsesCustomToolNames(requestRawJSON []byte) map[string]struct{} {
 			if cName := toolNames.claudeName(name); cName != "" {
 				names[cName] = struct{}{}
 			}
+			// When Claude emits a bare child name for a unique namespaced custom tool,
+			// splitResponsesQualifiedFunctionCallFromRequestWithSearch resolves it via
+			// uniqueNamespaceChildWinner, so register the bare child name here too.
+			if !descriptor.direct && descriptor.childName != "" {
+				if unique, ok := uniqueNamespaceChildWinner(winners, descriptor.childName); ok && unique.name == descriptor.name && unique.order == descriptor.order {
+					names[descriptor.childName] = struct{}{}
+				}
+			}
 		}
 	}
 	return names
@@ -1073,6 +1114,9 @@ func splitResponsesQualifiedFunctionCallFromRequestWithSearch(requestRawJSON []b
 	identity := toolNames.identity(qualifiedName)
 
 	descriptor, ok := winners[identity]
+	if !ok {
+		descriptor, ok = uniqueNamespaceChildWinner(winners, identity)
+	}
 	if !ok {
 		return identity, ""
 	}

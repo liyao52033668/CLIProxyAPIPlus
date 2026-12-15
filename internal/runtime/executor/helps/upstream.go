@@ -53,9 +53,17 @@ type UpstreamRequest struct {
 	Client *http.Client
 	// Decode optional body decoder for error/success bodies (gzip/br/zstd).
 	Decode ResponseBodyDecoder
+	// Compress optional request body compressor selector (e.g. Claude gzip).
+	Compress func(*http.Request, []byte, *config.Config) *http.Request
+	// ShouldRetryUncompressed optional predicate evaluated on non-2xx responses
+	// from a compressed request attempt using the decoded response body. When it
+	// returns true, the request is retried once uncompressed.
+	ShouldRetryUncompressed func(*http.Response, []byte) bool
 	// SkipRequestLog skips RecordUpstreamRequest when the caller already logged.
 	SkipRequestLog bool
 }
+
+const upstreamRetryInspectMaxBytes = 1 << 20
 
 // DoJSON executes an upstream request, fully reads a successful response body,
 // and records the standard request/response log hooks. On non-2xx it returns
@@ -63,13 +71,15 @@ type UpstreamRequest struct {
 // When req.Decode is set, both error and success bodies are passed through it
 // (used for Content-Encoding decompression such as Claude responses).
 func DoJSON(ctx context.Context, cfg *config.Config, req UpstreamRequest) (status int, body []byte, headers http.Header, err error) {
-	httpResp, errDo := doUpstream(ctx, cfg, req, true)
+	httpResp, errBody, hasErrBody, errDo := doUpstream(ctx, cfg, req, true)
 	if errDo != nil {
 		return 0, nil, nil, errDo
 	}
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		errBody := ReadHTTPErrorBodyWithDecode(ctx, cfg, httpResp, req.Decode)
+		if !hasErrBody {
+			errBody = ReadHTTPErrorBodyWithDecode(ctx, cfg, httpResp, req.Decode)
+		}
 		CloseResponseBody(req.Provider, httpResp.Body)
 		return httpResp.StatusCode, nil, httpResp.Header.Clone(), UpstreamStatusError{
 			Code: httpResp.StatusCode,
@@ -104,12 +114,14 @@ func DoJSON(ctx context.Context, cfg *config.Config, req UpstreamRequest) (statu
 // When req.Decode is set on success, httpResp.Body is replaced with the decoded
 // reader (caller still closes it).
 func DoStream(ctx context.Context, cfg *config.Config, req UpstreamRequest) (*http.Response, error) {
-	httpResp, errDo := doUpstream(ctx, cfg, req, true)
+	httpResp, errBody, hasErrBody, errDo := doUpstream(ctx, cfg, req, true)
 	if errDo != nil {
 		return nil, errDo
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		errBody := ReadHTTPErrorBodyWithDecode(ctx, cfg, httpResp, req.Decode)
+		if !hasErrBody {
+			errBody = ReadHTTPErrorBodyWithDecode(ctx, cfg, httpResp, req.Decode)
+		}
 		CloseResponseBody(req.Provider, httpResp.Body)
 		return nil, UpstreamStatusError{Code: httpResp.StatusCode, Msg: string(errBody)}
 	}
@@ -125,7 +137,30 @@ func DoStream(ctx context.Context, cfg *config.Config, req UpstreamRequest) (*ht
 	return httpResp, nil
 }
 
-func doUpstream(ctx context.Context, cfg *config.Config, req UpstreamRequest, logRequest bool) (*http.Response, error) {
+func readDecodedErrorBodyLimited(provider string, httpResp *http.Response, decode ResponseBodyDecoder, limit int64) ([]byte, error) {
+	if httpResp == nil || httpResp.Body == nil {
+		return nil, nil
+	}
+	reader := io.ReadCloser(httpResp.Body)
+	if decode != nil {
+		decoded, errDecode := decode(httpResp.Body, httpResp.Header.Get("Content-Encoding"))
+		if errDecode != nil {
+			CloseResponseBody(provider, httpResp.Body)
+			httpResp.Body = http.NoBody
+			return nil, errDecode
+		}
+		reader = decoded
+	}
+	body, errRead := io.ReadAll(io.LimitReader(reader, limit))
+	CloseResponseBody(provider, reader)
+	httpResp.Body = http.NoBody
+	if errRead != nil {
+		return nil, errRead
+	}
+	return body, nil
+}
+
+func doUpstream(ctx context.Context, cfg *config.Config, req UpstreamRequest, logRequest bool) (*http.Response, []byte, bool, error) {
 	method := req.Method
 	if method == "" {
 		method = http.MethodPost
@@ -136,7 +171,7 @@ func doUpstream(ctx context.Context, cfg *config.Config, req UpstreamRequest, lo
 	}
 	httpReq, errNew := http.NewRequestWithContext(ctx, method, req.URL, bodyReader)
 	if errNew != nil {
-		return nil, errNew
+		return nil, nil, false, errNew
 	}
 	if req.Headers != nil {
 		httpReq.Header = req.Headers.Clone()
@@ -150,11 +185,44 @@ func doUpstream(ctx context.Context, cfg *config.Config, req UpstreamRequest, lo
 	if client == nil {
 		client = NewProxyAwareHTTPClient(ctx, cfg, req.Auth, 0)
 	}
+	if req.Compress != nil {
+		if compressed := req.Compress(httpReq, req.Body, cfg); compressed != nil {
+			httpResp, errDo := client.Do(compressed)
+			if errDo != nil {
+				if httpResp != nil && httpResp.Body != nil {
+					CloseResponseBody(req.Provider, httpResp.Body)
+				}
+				RecordAPIResponseError(ctx, cfg, errDo)
+				return nil, nil, false, errDo
+			}
+			if (httpResp.StatusCode >= 200 && httpResp.StatusCode < 300) || req.ShouldRetryUncompressed == nil {
+				RecordAPIResponseMetadata(ctx, cfg, httpResp.StatusCode, httpResp.Header.Clone())
+				return httpResp, nil, false, nil
+			}
+			errBody, errRead := readDecodedErrorBodyLimited(req.Provider, httpResp, req.Decode, upstreamRetryInspectMaxBytes)
+			if errRead != nil {
+				RecordAPIResponseMetadata(ctx, cfg, httpResp.StatusCode, httpResp.Header.Clone())
+				RecordAPIResponseError(ctx, cfg, errRead)
+				return nil, nil, false, errRead
+			}
+			if !req.ShouldRetryUncompressed(httpResp, errBody) {
+				RecordAPIResponseMetadata(ctx, cfg, httpResp.StatusCode, httpResp.Header.Clone())
+				AppendAPIResponseChunk(ctx, cfg, errBody)
+				LogWithRequestID(ctx).Debugf(
+					"request error, error status: %d, error message: %s",
+					httpResp.StatusCode,
+					SummarizeErrorBody(httpResp.Header.Get("Content-Type"), errBody),
+				)
+				return httpResp, errBody, true, nil
+			}
+			// Retry once uncompressed after an encoding rejection.
+		}
+	}
 	httpResp, errDo := client.Do(httpReq)
 	if errDo != nil {
 		RecordAPIResponseError(ctx, cfg, errDo)
-		return nil, errDo
+		return nil, nil, false, errDo
 	}
 	RecordAPIResponseMetadata(ctx, cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	return httpResp, nil
+	return httpResp, nil, false, nil
 }

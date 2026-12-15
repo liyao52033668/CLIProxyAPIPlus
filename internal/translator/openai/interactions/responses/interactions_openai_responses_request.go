@@ -17,8 +17,23 @@ func ConvertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 	if streamValue, ok := requestStreamValue(root, stream); ok {
 		out, _ = sjson.SetBytes(out, "stream", streamValue)
 	}
-	if instructions := root.Get("instructions"); instructions.Exists() {
-		out, _ = sjson.SetBytes(out, "system_instruction", responsesInstructionsText(instructions))
+	input := root.Get("input")
+	leadingSystemTexts, preservedLeadingSteps, skipLeadingInput := extractLeadingResponsesSystemInstructions(input)
+	if instructions := root.Get("instructions"); instructions.Exists() || len(leadingSystemTexts) > 0 {
+		var systemParts []string
+		baseInstructions := ""
+		if instructions.Exists() {
+			baseInstructions = responsesInstructionsText(instructions)
+			if strings.TrimSpace(baseInstructions) != "" {
+				systemParts = append(systemParts, baseInstructions)
+			}
+		}
+		systemParts = append(systemParts, leadingSystemTexts...)
+		if len(systemParts) > 0 {
+			out, _ = sjson.SetBytes(out, "system_instruction", strings.Join(systemParts, "\n\n"))
+		} else if instructions.Exists() {
+			out, _ = sjson.SetBytes(out, "system_instruction", baseInstructions)
+		}
 	}
 	if previousResponseID := firstNonEmpty(root.Get("previous_response_id").String(), root.Get("previous_interaction_id").String()); previousResponseID != "" {
 		out, _ = sjson.SetBytes(out, "previous_interaction_id", previousResponseID)
@@ -31,8 +46,8 @@ func ConvertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 	}
 	forAntigravity := isAntigravityModel(model)
 	forDevin := isDevinModel(model) || !forAntigravity
-	if input := root.Get("input"); input.Exists() {
-		out = setResponsesInputOnInteractions(out, input, forAntigravity)
+	if input.Exists() {
+		out = setResponsesInputOnInteractions(out, input, skipLeadingInput, preservedLeadingSteps, forAntigravity)
 	}
 	out = appendResponsesToolsToInteractions(out, root, forAntigravity, forDevin)
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
@@ -229,21 +244,145 @@ func interactionsThinkingEffort(root gjson.Result) string {
 	return ""
 }
 
-func setResponsesInputOnInteractions(out []byte, input gjson.Result, forAntigravity bool) []byte {
+func isResponsesSystemMessageItem(item gjson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+	if itemType != "" && itemType != "message" {
+		return false
+	}
+	role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
+	return role == "system" || role == "developer"
+}
+
+// splitResponsesSystemContent extracts text parts to hoist into
+// system_instruction and preserves any forwardable non-text parts (such as
+// images, inline documents, or audio) so leading system/developer items never
+// silently drop media attachments.
+func splitResponsesSystemContent(content gjson.Result) (string, [][]byte) {
+	if !content.Exists() {
+		return "", nil
+	}
+	if content.Type == gjson.String {
+		return content.String(), nil
+	}
+	var texts []string
+	var nonTextParts [][]byte
+	inspectPart := func(part gjson.Result) {
+		if part.Type == gjson.String {
+			if text := part.String(); text != "" {
+				texts = append(texts, text)
+			}
+			return
+		}
+		if !part.IsObject() {
+			return
+		}
+		partType := strings.ToLower(strings.TrimSpace(part.Get("type").String()))
+		if partType == "" || partType == "input_text" || partType == "output_text" || partType == "text" {
+			if text := part.Get("text"); text.Exists() && text.Type == gjson.String {
+				if text.String() != "" {
+					texts = append(texts, text.String())
+				}
+				return
+			}
+		}
+		if converted, ok := responsesContentPartToInteractions(part); ok {
+			if gjson.GetBytes(converted, "type").String() == "text" {
+				if text := gjson.GetBytes(converted, "text").String(); text != "" {
+					texts = append(texts, text)
+				}
+				return
+			}
+			nonTextParts = append(nonTextParts, converted)
+		}
+	}
+	if content.IsObject() {
+		inspectPart(content)
+	} else if content.IsArray() {
+		content.ForEach(func(_, part gjson.Result) bool {
+			inspectPart(part)
+			return true
+		})
+	}
+	return strings.Join(texts, "\n"), nonTextParts
+}
+
+func buildResponsesUserInputStep(contentItems [][]byte) []byte {
+	step := []byte(`{"type":"user_input","content":[]}`)
+	if len(contentItems) > 0 {
+		step, _ = sjson.SetRawBytes(step, "content", translatorcommon.JoinRawArray(contentItems))
+	}
+	return step
+}
+
+func extractLeadingResponsesSystemInstructions(input gjson.Result) ([]string, [][]byte, int) {
+	if !input.Exists() {
+		return nil, nil, 0
+	}
+	if input.IsObject() {
+		if !isResponsesSystemMessageItem(input) {
+			return nil, nil, 0
+		}
+		text, nonTextParts := splitResponsesSystemContent(input.Get("content"))
+		var texts []string
+		if strings.TrimSpace(text) != "" {
+			texts = append(texts, text)
+		}
+		var preservedSteps [][]byte
+		if len(nonTextParts) > 0 {
+			preservedSteps = append(preservedSteps, buildResponsesUserInputStep(nonTextParts))
+		}
+		return texts, preservedSteps, 1
+	}
+	if !input.IsArray() {
+		return nil, nil, 0
+	}
+	var texts []string
+	var preservedSteps [][]byte
+	consumed := 0
+	input.ForEach(func(_, item gjson.Result) bool {
+		if !isResponsesSystemMessageItem(item) {
+			return false
+		}
+		consumed++
+		text, nonTextParts := splitResponsesSystemContent(item.Get("content"))
+		if strings.TrimSpace(text) != "" {
+			texts = append(texts, text)
+		}
+		if len(nonTextParts) > 0 {
+			preservedSteps = append(preservedSteps, buildResponsesUserInputStep(nonTextParts))
+		}
+		return true
+	})
+	return texts, preservedSteps, consumed
+}
+
+func setResponsesInputOnInteractions(out []byte, input gjson.Result, skipLeading int, preservedLeadingSteps [][]byte, forAntigravity bool) []byte {
 	functionNamesByCallID := make(map[string]string)
-	items := make([][]byte, 0)
+	items := make([][]byte, 0, len(preservedLeadingSteps))
+	items = append(items, preservedLeadingSteps...)
 	if input.Type == gjson.String {
 		items = append(items, interactionsTextStep("user_input", input.String()))
 	} else if input.IsArray() {
+		idx := 0
 		input.ForEach(func(_, item gjson.Result) bool {
+			if idx < skipLeading {
+				idx++
+				return true
+			}
+			idx++
 			if converted := responsesInputItemToInteractions(item, functionNamesByCallID, forAntigravity); converted != nil {
 				items = append(items, converted)
 			}
 			return true
 		})
 	} else if input.IsObject() {
-		if converted := responsesInputItemToInteractions(input, functionNamesByCallID, forAntigravity); converted != nil {
-			items = append(items, converted)
+		if skipLeading == 0 {
+			if converted := responsesInputItemToInteractions(input, functionNamesByCallID, forAntigravity); converted != nil {
+				items = append(items, converted)
+			}
 		}
 	}
 	if len(items) > 0 {
@@ -253,10 +392,15 @@ func setResponsesInputOnInteractions(out []byte, input gjson.Result, forAntigrav
 }
 
 func responsesInputItemToInteractions(item gjson.Result, functionNamesByCallID map[string]string, forAntigravity bool) []byte {
-	switch item.Get("type").String() {
+	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+	role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
+	if itemType == "" && role != "" {
+		itemType = "message"
+	}
+	switch itemType {
 	case "message":
 		stepType := "user_input"
-		if role := item.Get("role").String(); role == "assistant" || role == "model" {
+		if role == "assistant" || role == "model" {
 			stepType = "model_output"
 		}
 		step := []byte(`{"type":"","content":[]}`)
@@ -286,13 +430,13 @@ func responsesInputItemToInteractions(item gjson.Result, functionNamesByCallID m
 		return responsesFunctionOutputToInteractions(item, functionNamesByCallID, forAntigravity)
 	case "input_text", "output_text", "text":
 		stepType := "user_input"
-		if item.Get("type").String() == "output_text" {
+		if itemType == "output_text" {
 			stepType = "model_output"
 		}
 		return interactionsTextStep(stepType, item.Get("text").String())
 	case "input_image", "output_image":
 		stepType := "user_input"
-		if item.Get("type").String() == "output_image" {
+		if itemType == "output_image" {
 			stepType = "model_output"
 		}
 		step := []byte(`{"type":"","content":[]}`)
@@ -335,7 +479,7 @@ func appendResponsesContentToInteractions(step []byte, content gjson.Result) []b
 }
 
 func responsesContentPartToInteractions(part gjson.Result) ([]byte, bool) {
-	switch part.Get("type").String() {
+	switch strings.ToLower(strings.TrimSpace(part.Get("type").String())) {
 	case "input_text", "output_text", "text":
 		out := []byte(`{"type":"text","text":""}`)
 		out, _ = sjson.SetBytes(out, "text", part.Get("text").String())
@@ -596,7 +740,7 @@ func interactionsThoughtToResponses(item gjson.Result) []byte {
 }
 
 func interactionsContentPartToResponses(part gjson.Result, role string) ([]byte, bool) {
-	partType := part.Get("type").String()
+	partType := strings.ToLower(strings.TrimSpace(part.Get("type").String()))
 	if partType == "" && part.Get("text").Exists() {
 		partType = "text"
 	}

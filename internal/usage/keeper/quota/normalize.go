@@ -3,6 +3,7 @@ package quota
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -59,6 +60,13 @@ func NormalizeQuotaRows(output ProviderOutput) []QuotaRow {
 			return nil
 		}
 		return normalizeCommandCodeQuotaRows(*result)
+	case QwenworkResult:
+		return normalizeQwenworkQuotaRows(result)
+	case *QwenworkResult:
+		if result == nil {
+			return nil
+		}
+		return normalizeQwenworkQuotaRows(*result)
 	default:
 		return nil
 	}
@@ -283,7 +291,44 @@ func normalizeQoderQuotaRows(result QoderResult) []QuotaRow {
 	if usage.TotalUsagePercentage != 0 || row.UsedPercent == nil {
 		row.UsedPercent = floatPtr(usage.TotalUsagePercentage)
 	}
-	return []QuotaRow{row}
+	rows := []QuotaRow{row}
+	appendBucket := func(key, label string, bucket *QoderUserQuota) {
+		if bucket == nil {
+			return
+		}
+		bucketRow := QuotaRow{
+			Key:       key,
+			Label:     label,
+			Scope:     "credits",
+			Metric:    firstNonEmpty(bucket.Unit, metric),
+			Used:      floatPtr(bucket.Used),
+			Limit:     floatPtr(bucket.Total),
+			Remaining: floatPtr(bucket.Remaining),
+		}
+		if bucket.Percentage != 0 {
+			bucketRow.UsedPercent = floatPtr(bucket.Percentage)
+		}
+		rows = append(rows, bucketRow)
+	}
+	appendBucket("plan", "Plan Credits", usage.PlanQuota)
+	for i := range usage.AddOnQuotas {
+		bucket := usage.AddOnQuotas[i]
+		appendBucket("addon."+strconv.Itoa(i+1), "Resource Package #"+strconv.Itoa(i+1), &bucket)
+	}
+	if usage.SharedQuota != nil {
+		bucket := usage.SharedQuota
+		sharedRow := QuotaRow{
+			Key:       "shared",
+			Label:     "Shared Credits",
+			Scope:     "shared",
+			Metric:    firstNonEmpty(bucket.Unit, metric),
+			Used:      floatPtr(bucket.Used),
+			Limit:     floatPtr(bucket.Total),
+			Remaining: floatPtr(bucket.Remaining),
+		}
+		rows = append(rows, sharedRow)
+	}
+	return rows
 }
 
 func normalizeCommandCodeQuotaRows(result CommandCodeResult) []QuotaRow {
@@ -456,4 +501,65 @@ func intPtr(value int64) *int64 {
 
 func boolPtr(value bool) *bool {
 	return &value
+}
+
+func normalizeQwenworkQuotaRows(result QwenworkResult) []QuotaRow {
+	if result.Quota == nil {
+		return nil
+	}
+	q := result.Quota
+	rows := make([]QuotaRow, 0, 4)
+	plan := firstNonEmpty(q.Plan, "QwenWork")
+	creditsRow := QuotaRow{
+		Key:       "credits",
+		Label:     "Credits",
+		Scope:     "credits",
+		Metric:    plan,
+		Limit:     q.Total,
+		Remaining: q.Remaining,
+		ResetAt:   q.NextRefreshAt,
+	}
+	if q.Total != nil && q.Remaining != nil {
+		used := *q.Total - *q.Remaining
+		if used < 0 {
+			used = 0
+		}
+		creditsRow.Used = floatPtr(used)
+		if *q.Total > 0 {
+			usedPercent := used / *q.Total * 100
+			if usedPercent > 100 {
+				usedPercent = 100
+			}
+			creditsRow.UsedPercent = floatPtr(usedPercent)
+		}
+	}
+	rows = append(rows, creditsRow)
+	if q.Monthly != nil {
+		rows = append(rows, QuotaRow{
+			Key:       "monthly_credits",
+			Label:     "Monthly credits",
+			Scope:     "monthly",
+			Metric:    plan,
+			Remaining: q.Monthly,
+		})
+	}
+	if q.Longterm != nil {
+		rows = append(rows, QuotaRow{
+			Key:       "other_credits",
+			Label:     "Other credits",
+			Scope:     "longterm",
+			Metric:    plan,
+			Remaining: q.Longterm,
+		})
+	}
+	if q.Daily != nil {
+		rows = append(rows, QuotaRow{
+			Key:       "daily_credits",
+			Label:     "Daily credits",
+			Scope:     "daily",
+			Metric:    plan,
+			Remaining: q.Daily,
+		})
+	}
+	return rows
 }

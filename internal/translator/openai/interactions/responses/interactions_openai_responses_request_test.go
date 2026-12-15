@@ -877,3 +877,54 @@ func TestConvertOpenAIResponsesRequestToInteractions_AntigravityDoesNotFilterDev
 		t.Fatalf("expected mcp__codex_app__automation_update to be kept in antigravity output: %s", string(out))
 	}
 }
+
+func TestConvertOpenAIResponsesRequestToInteractions_LeadingSystemMixedCaseMediaPreserved(t *testing.T) {
+	responsesPayload := []byte(`{
+		"model": "gemini-2.5-pro",
+		"input": [
+			{
+				"type": "message",
+				"role": "system",
+				"content": [
+					{"type": "INPUT_TEXT", "text": "Follow instructions carefully."},
+					{"type": "  Input_Image  ", "image_url": "data:image/png;base64,aGVsbG8="}
+				]
+			},
+			{
+				"type": "message",
+				"role": "user",
+				"content": [{"type": "INPUT_TEXT", "text": "Describe the image"}]
+			}
+		]
+	}`)
+
+	out := ConvertOpenAIResponsesRequestToInteractions("gemini-2.5-pro", responsesPayload, false)
+
+	if got := gjson.GetBytes(out, "system_instruction").String(); got != "Follow instructions carefully." {
+		t.Fatalf("system_instruction = %q, want %q; full=%s", got, "Follow instructions carefully.", string(out))
+	}
+
+	// Leading system image attachment must be preserved in the first turn's content rather than dropped.
+	var foundImage bool
+	gjson.GetBytes(out, "input").ForEach(func(_, turn gjson.Result) bool {
+		turn.Get("content").ForEach(func(_, part gjson.Result) bool {
+			if part.Get("type").String() == "image" && part.Get("mime_type").String() == "image/png" && part.Get("data").String() == "aGVsbG8=" {
+				foundImage = true
+			}
+			return true
+		})
+		return true
+	})
+	if !foundImage {
+		t.Fatalf("expected mixed-case INPUT_IMAGE part from leading system message to be preserved; out=%s", string(out))
+	}
+}
+
+func TestInteractionsMediaTypeCaseAndWhitespace(t *testing.T) {
+	for raw, want := range map[string]string{" ImAge ": "input_image", " DocUment ": "input_file", " ViDeO ": "input_file", " AuDio ": "output_text"} {
+		item, ok := interactionsContentPartToResponses(gjson.Parse(`{"type":"`+raw+`","data":"YQ=="}`), "user")
+		if !ok || gjson.GetBytes(item, "type").String() != want {
+			t.Errorf("%q: %s (ok=%t)", raw, item, ok)
+		}
+	}
+}

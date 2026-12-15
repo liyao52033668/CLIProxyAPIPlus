@@ -160,7 +160,30 @@ func (e *LobsterAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
 		var param any
 		emitted := false
+		seenDone := false
+		sawFinishReason := false
+		terminalSeen := false
 		var streamErr error
+		// emit forwards one translated payload. A literal [DONE] is dropped
+		// because OpenAI-format handlers own the SSE terminator, while
+		// terminal events are recorded so a completed stream is not failed again
+		// at EOF.
+		emit := func(payload []byte) bool {
+			payload = bytes.Clone(payload)
+			if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
+				return true
+			}
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Payload: payload}:
+			case <-ctx.Done():
+				return false
+			}
+			emitted = true
+			if bytes.Contains(payload, []byte(`"type":"message_stop"`)) || bytes.Contains(payload, []byte(`"type":"response.completed"`)) {
+				terminalSeen = true
+			}
+			return true
+		}
 		for scanner.Scan() {
 			line := bytes.Clone(scanner.Bytes())
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
@@ -181,31 +204,74 @@ func (e *LobsterAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 			if !bytes.HasPrefix(trimmed, []byte("data:")) {
 				continue
 			}
-			if payload := bytes.TrimSpace(trimmed[5:]); bytes.Equal(payload, []byte("[DONE]")) {
-				continue
+			payload := bytes.TrimSpace(trimmed[5:])
+			if bytes.Equal(payload, []byte("[DONE]")) {
+				seenDone = true
+			} else if !sawFinishReason && openAICompatChunkHasFinishReason(payload) {
+				sawFinishReason = true
 			}
+			// The terminator must reach the translator: Claude and Responses
+			// clients only receive their terminal events (message_stop /
+			// response.completed) when the translator observes [DONE].
 			chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, trimmed, &param)
 			for i := range chunks {
-				payload := bytes.Clone(chunks[i])
-				if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
-					// The handler layer owns the SSE terminator.
-					continue
+				if !emit(chunks[i]) {
+					return
 				}
-				out <- cliproxyexecutor.StreamChunk{Payload: payload}
-				emitted = true
+			}
+			if seenDone {
+				// Upstream may append non-SSE metadata after the terminator.
+				break
 			}
 		}
 		if errScan := scanner.Err(); errScan != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
 			reporter.PublishFailure(ctx)
-			out <- cliproxyexecutor.StreamChunk{Err: errScan}
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
+			case <-ctx.Done():
+			}
 			return
 		}
 		if streamErr != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 			reporter.PublishFailure(ctx)
-			out <- cliproxyexecutor.StreamChunk{Err: streamErr}
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
+			case <-ctx.Done():
+			}
 			return
+		}
+		if !seenDone && !terminalSeen {
+			// A relay may close the SSE connection without the terminal [DONE]
+			// marker. Once a finish reason was observed the generation is
+			// complete, so feed a synthetic terminator through the translator
+			// and let it emit the pending terminal events. Without a finish
+			// reason the stream is truncated and must fail visibly instead of
+			// leaving the downstream stream unterminated.
+			if ctx.Err() != nil {
+				return
+			}
+			canFinalize := sawFinishReason
+			if from == sdktranslator.FormatOpenAIResponse {
+				canFinalize = helps.CanFinalizeResponseStream(param)
+			}
+			if (from == sdktranslator.FormatClaude || from == sdktranslator.FormatOpenAIResponse) && !canFinalize {
+				truncErr := statusErr{code: http.StatusBadGateway, msg: "lobsterai: upstream stream closed before finish_reason"}
+				helps.RecordAPIResponseError(ctx, e.cfg, truncErr)
+				reporter.PublishFailure(ctx)
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Err: truncErr}:
+				case <-ctx.Done():
+				}
+				return
+			}
+			chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, []byte("data: [DONE]"), &param)
+			for i := range chunks {
+				if !emit(chunks[i]) {
+					return
+				}
+			}
 		}
 		if !emitted {
 			log.Warnf("lobsterai: upstream stream closed without payload (status=%d)", httpResp.StatusCode)
@@ -466,7 +532,7 @@ func httpStatusForCode(code gjson.Result) int {
 	case 40100, 40101:
 		return http.StatusUnauthorized
 	case -1:
-		// The user endpoints answer -1 ("未登录") when the credential is not
+		// The user endpoints answer -1 (not logged in) when the credential is not
 		// accepted, which the conductor treats as a session failure.
 		return http.StatusUnauthorized
 	case 40200, 40201, 40202, 41606, 41607, 41608:

@@ -15,6 +15,7 @@ func NewDefaultProviderRegistry(caller ManagementAPICaller, configs ProviderConf
 		"kimi":        NewKimiProvider(caller, configs.Kimi),
 		"qoder":       NewQoderProvider(caller, configs.Qoder),
 		"commandcode": NewCommandCodeProvider(caller, configs.CommandCode),
+		"qwenwork":    NewQwenworkProvider(caller, configs.Qwenwork),
 	})
 }
 

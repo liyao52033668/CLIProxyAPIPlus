@@ -1313,3 +1313,349 @@ func TestFreebuffRefreshAdsInvalidImpressionURL(t *testing.T) {
 		t.Fatal("freebuffRefreshAds() = true, want false (invalid impression URL)")
 	}
 }
+
+func TestFreebuffQueuedPollDelayAndMessage(t *testing.T) {
+	cases := []struct {
+		in   time.Duration
+		want time.Duration
+	}{
+		{0, freebuffQueuedPollDefault},
+		{200 * time.Millisecond, freebuffQueuedPollMin},
+		{3 * time.Second, 3 * time.Second},
+		{30 * time.Second, freebuffQueuedPollMax},
+	}
+	for _, tc := range cases {
+		if got := freebuffQueuedPollDelay(tc.in); got != tc.want {
+			t.Fatalf("freebuffQueuedPollDelay(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+	session := &freebuffSession{position: 2, queueDepth: 5, estimatedWait: 4 * time.Second}
+	if got := freebuffQueueMessage("session queued", session); !strings.Contains(got, "position 2/5") || !strings.Contains(got, "retry in about 4s") {
+		t.Fatalf("freebuffQueueMessage() = %q", got)
+	}
+	if got := freebuffQueueMessage("session queued", nil); got != "freebuff: session queued" {
+		t.Fatalf("freebuffQueueMessage(nil) = %q", got)
+	}
+}
+
+func TestFreebuffMissingRunErrorDetection(t *testing.T) {
+	if !isFreebuffMissingRunError(http.StatusBadRequest, []byte(`{"error":"runid not found"}`)) {
+		t.Fatal("runid not found should be treated as a missing run")
+	}
+	if !isFreebuffMissingRunError(http.StatusBadRequest, []byte(`{"message":"RunId not running"}`)) {
+		t.Fatal("runid not running should be treated as a missing run")
+	}
+	if isFreebuffMissingRunError(http.StatusBadRequest, []byte(`{"error":"invalid_request_error"}`)) {
+		t.Fatal("unrelated 400 must not be treated as a missing run")
+	}
+	if isFreebuffMissingRunError(http.StatusInternalServerError, []byte(`{"error":"run not found"}`)) {
+		t.Fatal("500 must not be treated as a missing run")
+	}
+}
+
+func TestFreebuffHTTPErrorMarksAccountSuspendedTOS(t *testing.T) {
+	err := freebuffHTTPError(http.StatusForbidden, []byte(`{"error":"account_suspended","message":"suspended"}`), nil, "sk-secret")
+	var tos interface{ IsTOSViolation() bool }
+	if !errors.As(err, &tos) || tos == nil || !tos.IsTOSViolation() {
+		t.Fatalf("account_suspended error must be marked as TOS violation: %#v", err)
+	}
+	if strings.Contains(err.Error(), "sk-secret") {
+		t.Fatalf("error leaked secret: %q", err.Error())
+	}
+	plain := freebuffHTTPError(http.StatusForbidden, []byte(`{"error":"country_blocked"}`), nil)
+	var plainTOS interface{ IsTOSViolation() bool }
+	if errors.As(plain, &plainTOS) && plainTOS != nil && plainTOS.IsTOSViolation() {
+		t.Fatalf("country_blocked must not be marked as TOS violation: %#v", plain)
+	}
+}
+
+func TestFreebuffChatSendsProtocolHeaders(t *testing.T) {
+	var headers http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers = r.Header.Clone()
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+	defer server.Close()
+
+	executor := NewFreebuffExecutor(&config.Config{})
+	auth := freebuffTestAuth(server.URL, nil)
+	resp, err := executor.chat(t.Context(), auth, []byte(`{}`), "z-ai/glm-5.3-flash", "instance-9")
+	if err != nil {
+		t.Fatalf("chat() error = %v", err)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			t.Errorf("close body: %v", errClose)
+		}
+	}()
+	for key, want := range map[string]string{
+		"x-freebuff-sse-gzip-recovery": "1",
+		"x-freebuff-model":             "z-ai/glm-5.3-flash",
+		"x-freebuff-instance-id":       "instance-9",
+		"x-freebuff-multi-session":     "1",
+	} {
+		if got := headers.Get(key); got != want {
+			t.Fatalf("%s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestFreebuffExecutorRetriesOnceAfterMissingRun(t *testing.T) {
+	var chats, starts int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/freebuff/session", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "active", "model": "deepseek/deepseek-v4-flash", "instanceId": "instance-1",
+		})
+	})
+	mux.HandleFunc("/api/v1/agent-runs", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["action"] == "START" {
+			n := atomic.AddInt32(&starts, 1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"runId": "run-1" + string(rune('0'+n))})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/api/v1/chat/completions", func(w http.ResponseWriter, _ *http.Request) {
+		if atomic.AddInt32(&chats, 1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"runid not found"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			`data: {"id":"chat-1","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}` + "\n\n" +
+				"data: [DONE]\n\n",
+		))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	executor := NewFreebuffExecutor(&config.Config{})
+	auth := freebuffTestAuth(server.URL, nil)
+	req := cliproxyexecutor.Request{
+		Model:   "deepseek/deepseek-v4-flash",
+		Payload: []byte(`{"model":"deepseek/deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":true}`),
+	}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai")}
+	result, err := executor.ExecuteStream(context.Background(), auth, req, opts)
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("stream chunk error = %v", chunk.Err)
+		}
+	}
+	if got := atomic.LoadInt32(&chats); got != 2 {
+		t.Fatalf("chat calls = %d, want 2 (one retry after missing run)", got)
+	}
+	if got := atomic.LoadInt32(&starts); got != 2 {
+		t.Fatalf("START calls = %d, want 2", got)
+	}
+}
+
+func TestFreebuffExecuteStreamReleasesLeaseOnPrepError(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/freebuff/session", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "active", "model": "deepseek/deepseek-v4-flash", "instanceId": "instance-lease",
+		})
+	})
+	mux.HandleFunc("/api/v1/agent-runs", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["action"] == "START" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"runId": "run-lease"})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/api/v1/chat/completions", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			`data: {"id":"chat-lease","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}` + "\n\n" +
+				"data: [DONE]\n\n",
+		))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	executor := NewFreebuffExecutor(&config.Config{})
+	auth := freebuffTestAuth(server.URL, map[string]string{cliproxyauth.AttributeAPIKey: "key-lease-release-test"})
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai")}
+
+	// 1. Trigger prep failure with malformed JSON.
+	badReq := cliproxyexecutor.Request{
+		Model:   "deepseek/deepseek-v4-flash",
+		Payload: []byte(`{not-valid-json`),
+	}
+	if _, err := executor.ExecuteStream(context.Background(), auth, badReq, opts); err == nil {
+		t.Fatal("expected error for malformed JSON payload")
+	}
+
+	// 2. Trigger prep failure with JSON non-object (reaches buildFreebuffPayload after acquiring lease).
+	arrayReq := cliproxyexecutor.Request{
+		Model:   "deepseek/deepseek-v4-flash",
+		Payload: []byte(`[]`),
+	}
+	if _, err := executor.ExecuteStream(context.Background(), auth, arrayReq, opts); err == nil {
+		t.Fatal("expected error for non-object JSON payload")
+	}
+
+	// 3. Subsequent valid request must acquire the credential lease without deadlocking.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	goodReq := cliproxyexecutor.Request{
+		Model:   "deepseek/deepseek-v4-flash",
+		Payload: []byte(`{"model":"deepseek/deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":true}`),
+	}
+	result, err := executor.ExecuteStream(ctx, auth, goodReq, opts)
+	if err != nil {
+		t.Fatalf("valid ExecuteStream after prep error failed (lease leaked?): %v", err)
+	}
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("stream chunk error = %v", chunk.Err)
+		}
+	}
+}
+
+func TestFreebuffCoercedModelReclampsReasoningEffort(t *testing.T) {
+	cases := []struct {
+		name            string
+		requestedModel  string
+		admittedModel   string
+		requestedEffort string
+		wantEffort      string
+		wantPresent     bool
+	}{
+		{
+			name:            "coerced to non-reasoning model strips effort",
+			requestedModel:  "openai/gpt-5.6-luna",
+			admittedModel:   "upstage/solar-pro4",
+			requestedEffort: "xhigh",
+			wantPresent:     false,
+		},
+		{
+			name:            "coerced to 3-step ladder clamps medium to high",
+			requestedModel:  "openai/gpt-5.6-luna",
+			admittedModel:   "deepseek/deepseek-v4-flash",
+			requestedEffort: "medium",
+			wantEffort:      "high",
+			wantPresent:     true,
+		},
+		{
+			name:            "coerced to 3-step ladder clamps xhigh to max",
+			requestedModel:  "openai/gpt-5.6-luna",
+			admittedModel:   "deepseek/deepseek-v4-flash",
+			requestedEffort: "xhigh",
+			wantEffort:      "max",
+			wantPresent:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var capturedBody map[string]any
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/freebuff/session", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "active", "model": tc.admittedModel, "instanceId": "inst-coerce",
+				})
+			})
+			mux.HandleFunc("/api/v1/agent-runs", func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body["action"] == "START" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"runId": "run-coerce"})
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			mux.HandleFunc("/api/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(
+					`data: {"id":"chat-coerce","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+
+			executor := NewFreebuffExecutor(&config.Config{})
+			auth := freebuffTestAuth(server.URL, map[string]string{cliproxyauth.AttributeAPIKey: "key-coerce-" + tc.name})
+			req := cliproxyexecutor.Request{
+				Model: tc.requestedModel,
+				Payload: []byte(fmt.Sprintf(
+					`{"model":%q,"messages":[{"role":"user","content":"hi"}],"reasoning_effort":%q,"stream":true}`,
+					tc.requestedModel, tc.requestedEffort,
+				)),
+			}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai")}
+			result, err := executor.ExecuteStream(context.Background(), auth, req, opts)
+			if err != nil {
+				t.Fatalf("ExecuteStream() error = %v", err)
+			}
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					t.Fatalf("stream chunk error = %v", chunk.Err)
+				}
+			}
+			if capturedBody["model"] != tc.admittedModel {
+				t.Fatalf("upstream model = %v, want %q", capturedBody["model"], tc.admittedModel)
+			}
+			gotEffort, exists := capturedBody["reasoning_effort"]
+			if exists != tc.wantPresent {
+				t.Fatalf("reasoning_effort present = %v (%v), want %v", exists, gotEffort, tc.wantPresent)
+			}
+			if tc.wantPresent && gotEffort != tc.wantEffort {
+				t.Fatalf("reasoning_effort = %v, want %q", gotEffort, tc.wantEffort)
+			}
+		})
+	}
+}
+
+func TestFreebuffCorruptGzipResponseReturns502(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("definitely-not-gzip"))
+	}))
+	defer server.Close()
+
+	executor := NewFreebuffExecutor(&config.Config{})
+	auth := freebuffTestAuth(server.URL, map[string]string{cliproxyauth.AttributeAPIKey: "key-corrupt-gzip"})
+
+	_, err := executor.chat(t.Context(), auth, []byte(`{}`), "z-ai/glm-5.3-flash", "inst-1")
+	if err == nil {
+		t.Fatal("chat() expected error on corrupt gzip response")
+	}
+	var sc interface{ StatusCode() int }
+	if !errors.As(err, &sc) || sc.StatusCode() != http.StatusBadGateway {
+		t.Fatalf("chat() error = %v, want 502 BadGateway statusErr", err)
+	}
+
+	_, _, sessErr := executor.sessionRequest(t.Context(), auth, http.MethodGet, "z-ai/glm-5.3-flash", "")
+	if sessErr == nil {
+		t.Fatal("sessionRequest() expected error on corrupt gzip response")
+	}
+	if !errors.As(sessErr, &sc) || sc.StatusCode() != http.StatusBadGateway {
+		t.Fatalf("sessionRequest() error = %v, want 502 BadGateway statusErr", sessErr)
+	}
+}

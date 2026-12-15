@@ -16,6 +16,7 @@ const (
 	AttributeAPIKey                      = "api_key"
 	AttributeAuthKind                    = "auth_kind"
 	AttributeCodexDisableImageGeneration = "codex_disable_image_generation"
+	AttributeHTTPToWebsockets            = "http_to_websockets"
 	AttributeConfigIndex                 = "config_index"
 	AttributePath                        = "path"
 	AttributeRuntimeOnly                 = "runtime_only"

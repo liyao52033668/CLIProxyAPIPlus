@@ -40,3 +40,37 @@ func TestIsClaudeThinkingModel(t *testing.T) {
 		})
 	}
 }
+
+func TestIsClaudeLegacySystemReminderModel(t *testing.T) {
+	tests := []struct {
+		model string
+		want  bool
+	}{
+		{"claude-opus-4-6", true},
+		{"claude-opus-4-6(high)", true},
+		{"claude-opus-4-6(16384)", true},
+		{"claude-opus-4-6-thinking", true},
+		{"anthropic/claude-opus-4-6(high)", true},
+		{"  Claude-Sonnet-4.6(medium)  ", true},
+		{"claude-sonnet-4.5", true},
+		{"claude-haiku-4.5", true},
+		{"claude-3-5-sonnet-20241022", true},
+		{"claude-3.5-sonnet-20241022", true},
+		{"claude-3-opus-20240229", true},
+		{"claude-3-haiku-20240307", true},
+		{"claude-3-7-sonnet-20250219-thinking", true},
+		{"claude-opus-4-8", false},
+		{"claude-opus-4-8(high)", false},
+		{"claude-sonnet-5", false},
+		{"gpt-5.4", false},
+		{"", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.model, func(t *testing.T) {
+			if got := IsClaudeLegacySystemReminderModel(tt.model); got != tt.want {
+				t.Errorf("IsClaudeLegacySystemReminderModel(%q) = %v, want %v", tt.model, got, tt.want)
+			}
+		})
+	}
+}

@@ -111,9 +111,10 @@ func (s *FileBodySource) Paths() []string {
 	return paths
 }
 
-func (s *FileBodySource) WriteTo(w io.Writer) error {
+func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
+	var written int64
 	if s == nil || w == nil {
-		return nil
+		return written, nil
 	}
 	for _, path := range s.Paths() {
 		file, errOpen := os.Open(path)
@@ -121,22 +122,23 @@ func (s *FileBodySource) WriteTo(w io.Writer) error {
 			if os.IsNotExist(errOpen) {
 				continue
 			}
-			return errOpen
+			return written, errOpen
 		}
-		_, errCopy := io.Copy(w, file)
+		n, errCopy := io.Copy(w, file)
+		written += n
 		if errClose := file.Close(); errClose != nil && errCopy == nil {
 			errCopy = errClose
 		}
 		if errCopy != nil {
-			return errCopy
+			return written, errCopy
 		}
 	}
-	return nil
+	return written, nil
 }
 
 func (s *FileBodySource) Bytes() ([]byte, error) {
 	var body bytes.Buffer
-	if errWrite := s.WriteTo(&body); errWrite != nil {
+	if _, errWrite := s.WriteTo(&body); errWrite != nil {
 		return nil, errWrite
 	}
 	return body.Bytes(), nil

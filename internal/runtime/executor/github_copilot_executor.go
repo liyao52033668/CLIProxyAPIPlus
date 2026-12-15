@@ -1498,7 +1498,8 @@ func normalizeGitHubCopilotResponsesTools(body []byte) []byte {
 	}
 	if toolChoice.Type == gjson.JSON {
 		choiceType := toolChoice.Get("type").String()
-		if isGitHubCopilotResponsesBuiltinTool(choiceType) {
+		// A namespace groups declarations; it is not itself callable.
+		if strings.TrimSpace(choiceType) != "namespace" && isGitHubCopilotResponsesBuiltinTool(choiceType) {
 			body, _ = sjson.SetRawBytes(body, "tool_choice", []byte(toolChoice.Raw))
 			return body
 		}
@@ -1521,7 +1522,7 @@ func normalizeGitHubCopilotResponsesTools(body []byte) []byte {
 
 func isGitHubCopilotResponsesBuiltinTool(toolType string) bool {
 	switch strings.TrimSpace(toolType) {
-	case "computer", "computer_use_preview":
+	case "computer", "computer_use_preview", "namespace", "tool_search":
 		return true
 	default:
 		return false

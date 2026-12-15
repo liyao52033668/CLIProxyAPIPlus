@@ -3,9 +3,11 @@ package qoder
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -532,8 +534,20 @@ func DecodeAuthFieldToJSON(authStr string) (map[string]any, error) {
 	return result, nil
 }
 
-// GenerateMachineID creates a deterministic machine identifier.
+// GenerateMachineID creates a deterministic machine identifier in the dashed
+// UUIDv4 shape the official client reports for machineId.
 func GenerateMachineID(hostname, macAddr, system, machine string) string {
+	raw := fmt.Sprintf("%s-%s-%s-%s", hostname, macAddr, system, machine)
+	sum := md5.Sum([]byte(raw))
+	h := hex.EncodeToString(sum[:])
+	h = h[:12] + "4" + h[13:16] + "a" + h[17:]
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+// GenerateLegacyMachineID reproduces the pre-UUIDv4 SHA-256/base64url machine
+// identifier format so existing persisted credentials can be detected and
+// migrated cleanly.
+func GenerateLegacyMachineID(hostname, macAddr, system, machine string) string {
 	raw := fmt.Sprintf("%s-%s-%s-%s", hostname, macAddr, system, machine)
 	digest := sha256.Sum256([]byte(raw))
 	encoded := base64.RawURLEncoding.EncodeToString(digest[:])

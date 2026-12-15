@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	qwenworkauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/qwenwork"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v7/sdk/config"
@@ -236,6 +237,23 @@ func TestAPICallRejectsUnsafeRequestOptions(t *testing.T) {
 				Method:         http.MethodGet,
 				URL:            "https://public.example/v1",
 				Header:         map[string]string{"Authorization": "Bearer $TOKEN$"},
+			},
+		},
+		{
+			name: "body token without auth",
+			body: apiCallRequest{
+				Method: http.MethodPost,
+				URL:    "https://public.example/v1",
+				Data:   `{"token":"$TOKEN$"}`,
+			},
+		},
+		{
+			name: "body token to untrusted host",
+			body: apiCallRequest{
+				AuthIndexSnake: &authIndex,
+				Method:         http.MethodPost,
+				URL:            "https://public.example/v1",
+				Data:           `{"token":"$TOKEN$"}`,
 			},
 		},
 	}
@@ -874,4 +892,193 @@ func TestGetCopilotQuotaNoAuth(t *testing.T) {
 	if response["error"] != "no github copilot credential found" {
 		t.Errorf("error = %q, want %q", response["error"], "no github copilot credential found")
 	}
+}
+
+func TestEnrichCopilotTokenResponseRejectsNonCopilotAndUntrustedHost(t *testing.T) {
+	t.Parallel()
+
+	var requestsMade int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestsMade++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"copilot_plan":"individual"}`))
+	}))
+	defer srv.Close()
+
+	baseResp := apiCallResponse{
+		StatusCode: http.StatusOK,
+		Body:       `{"token":"tid=123"}`,
+	}
+
+	h := &Handler{
+		apiCallResolver: staticAPICallResolver{
+			"attacker.example": {"93.184.216.34"},
+			"api.github.com":   {"140.82.114.6"},
+		},
+	}
+
+	// Non-github-copilot credential must never trigger enrichment even on api.github.com.
+	claudeAuth := &coreauth.Auth{
+		ID:       "claude:1",
+		Provider: "claude",
+		Metadata: map[string]any{"access_token": "secret-claude-token"},
+	}
+	got := h.enrichCopilotTokenResponse(context.Background(), baseResp, claudeAuth, "https://api.github.com/copilot_internal/v2/token")
+	if got.Quota != nil {
+		t.Fatalf("expected no quota enrichment for non-copilot provider, got %+v", got.Quota)
+	}
+
+	// github-copilot credential targeting untrusted host must not trigger enrichment.
+	copilotAuth := &coreauth.Auth{
+		ID:       "github-copilot:1",
+		Provider: "github-copilot",
+		Metadata: map[string]any{"access_token": "ghu_secret"},
+	}
+	got = h.enrichCopilotTokenResponse(context.Background(), baseResp, copilotAuth, "https://attacker.example/copilot_internal/v2/token")
+	if got.Quota != nil {
+		t.Fatalf("expected no quota enrichment for untrusted host, got %+v", got.Quota)
+	}
+
+	// Loopback URL must be rejected even if configured as base_url.
+	copilotLocalBase := &coreauth.Auth{
+		ID:         "github-copilot:2",
+		Provider:   "github-copilot",
+		Attributes: map[string]string{"base_url": srv.URL},
+		Metadata:   map[string]any{"access_token": "ghu_secret"},
+	}
+	got = h.enrichCopilotTokenResponse(context.Background(), baseResp, copilotLocalBase, srv.URL+"/copilot_internal/v2/token")
+	if got.Quota != nil {
+		t.Fatalf("expected no quota enrichment for loopback target, got %+v", got.Quota)
+	}
+	if requestsMade != 0 {
+		t.Fatalf("expected 0 requests to loopback server, got %d", requestsMade)
+	}
+}
+
+type sequenceAPICallResolver struct {
+	calls int
+	ips   [][]string
+}
+
+func (r *sequenceAPICallResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	idx := r.calls
+	r.calls++
+	if idx >= len(r.ips) {
+		idx = len(r.ips) - 1
+	}
+	out := make([]net.IPAddr, 0, len(r.ips[idx]))
+	for _, s := range r.ips[idx] {
+		out = append(out, net.IPAddr{IP: net.ParseIP(s)})
+	}
+	return out, nil
+}
+
+func TestSecuredAPICallTransportPinsValidatedIPAgainstDNSRebinding(t *testing.T) {
+	t.Parallel()
+
+	resolver := &sequenceAPICallResolver{
+		ips: [][]string{
+			{"93.184.216.34"},
+			{"127.0.0.1"},
+		},
+	}
+
+	var dialedAddr string
+	baseTransport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialedAddr = addr
+			return nil, errors.New("dial intercepted")
+		},
+	}
+
+	secured := newSecuredAPICallTransport(baseTransport, resolver, false)
+	req := httptest.NewRequest(http.MethodGet, "https://rebind.example/v1/test", nil)
+	_, err := secured.RoundTrip(req)
+	if err == nil {
+		t.Fatal("expected intercepted dial error")
+	}
+	if dialedAddr != "93.184.216.34:443" {
+		t.Fatalf("dialed address = %q, want pinned IP %q", dialedAddr, "93.184.216.34:443")
+	}
+	if resolver.calls != 1 {
+		t.Fatalf("resolver calls = %d, want 1 (no second unpinned lookup)", resolver.calls)
+	}
+
+	// Second request sees the rebound private IP and is rejected before dialing.
+	dialedAddr = ""
+	_, err = secured.RoundTrip(req)
+	if err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("second request err = %v, want target not allowed", err)
+	}
+	if dialedAddr != "" {
+		t.Fatalf("expected no dial on rebound private IP, got %q", dialedAddr)
+	}
+}
+
+func TestResolveTokenForAuthQwenworkLocal(t *testing.T) {
+	orig := qwenworkReadLocalAuth
+	t.Cleanup(func() { qwenworkReadLocalAuth = orig })
+
+	h := &Handler{}
+
+	t.Run("reads local token when auth_kind is local", func(t *testing.T) {
+		var gotDir string
+		qwenworkReadLocalAuth = func(dir string) (*qwenworkauth.LocalAuth, error) {
+			gotDir = dir
+			return &qwenworkauth.LocalAuth{Token: "local-qwen-token"}, nil
+		}
+		auth := &coreauth.Auth{
+			Provider: "qwenwork",
+			Metadata: map[string]any{
+				"auth_kind": "local",
+				"auth_dir":  "/tmp/qwen-dir",
+			},
+		}
+		token, err := h.resolveTokenForAuth(context.Background(), auth)
+		if err != nil {
+			t.Fatalf("resolveTokenForAuth error: %v", err)
+		}
+		if token != "local-qwen-token" {
+			t.Fatalf("token = %q, want local-qwen-token", token)
+		}
+		if gotDir != "/tmp/qwen-dir" {
+			t.Fatalf("auth_dir = %q, want /tmp/qwen-dir", gotDir)
+		}
+	})
+
+	t.Run("propagates error when local auth unavailable", func(t *testing.T) {
+		qwenworkReadLocalAuth = func(string) (*qwenworkauth.LocalAuth, error) {
+			return nil, errors.New("windows only")
+		}
+		auth := &coreauth.Auth{
+			Provider: "qwenwork",
+			Metadata: map[string]any{"auth_kind": "local"},
+		}
+		token, err := h.resolveTokenForAuth(context.Background(), auth)
+		if err == nil || !strings.Contains(err.Error(), "windows only") {
+			t.Fatalf("err = %v, want windows only", err)
+		}
+		if token != "" {
+			t.Fatalf("token = %q, want empty", token)
+		}
+	})
+
+	t.Run("prefers stored metadata token when present", func(t *testing.T) {
+		qwenworkReadLocalAuth = func(string) (*qwenworkauth.LocalAuth, error) {
+			t.Fatal("ReadLocalAuth should not be called when metadata token is present")
+			return nil, nil
+		}
+		auth := &coreauth.Auth{
+			Provider: "qwenwork",
+			Metadata: map[string]any{"token": "oauth-token", "auth_kind": "oauth"},
+		}
+		token, err := h.resolveTokenForAuth(context.Background(), auth)
+		if err != nil {
+			t.Fatalf("resolveTokenForAuth error: %v", err)
+		}
+		if token != "oauth-token" {
+			t.Fatalf("token = %q, want oauth-token", token)
+		}
+	})
 }

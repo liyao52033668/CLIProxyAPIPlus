@@ -87,6 +87,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Claude.ToolSearch != newCfg.Claude.ToolSearch {
 		changes = append(changes, fmt.Sprintf("claude.tool-search: %t -> %t", oldCfg.Claude.ToolSearch, newCfg.Claude.ToolSearch))
 	}
+	if oldCfg.Claude.UpstreamRequestCompression != newCfg.Claude.UpstreamRequestCompression {
+		changes = append(changes, fmt.Sprintf("claude.upstream-request-compression: %t -> %t", oldCfg.Claude.UpstreamRequestCompression, newCfg.Claude.UpstreamRequestCompression))
+	}
 
 	// Quota-exceeded behavior
 	if oldCfg.QuotaExceeded.SwitchProject != newCfg.QuotaExceeded.SwitchProject {
@@ -109,9 +112,42 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		changes = append(changes, fmt.Sprintf("devin.sensitive-words: updated (%d -> %d entries)", len(oldCfg.Devin.SensitiveWords), len(newCfg.Devin.SensitiveWords)))
 	}
 
-	// Qoder outbound identity-sentence guard
+	// Qoder settings
 	if oldCfg.Qoder.IdentityGuardEnabled() != newCfg.Qoder.IdentityGuardEnabled() {
 		changes = append(changes, fmt.Sprintf("qoder.identity-guard: %t -> %t", oldCfg.Qoder.IdentityGuardEnabled(), newCfg.Qoder.IdentityGuardEnabled()))
+	}
+	if oldCfg.Qoder.QueueMaxRoundsValue() != newCfg.Qoder.QueueMaxRoundsValue() {
+		changes = append(changes, fmt.Sprintf("qoder.queue-max-rounds: %d -> %d", oldCfg.Qoder.QueueMaxRoundsValue(), newCfg.Qoder.QueueMaxRoundsValue()))
+	}
+	if oldCfg.Qoder.QueueMaxWaitSecondsValue() != newCfg.Qoder.QueueMaxWaitSecondsValue() {
+		changes = append(changes, fmt.Sprintf("qoder.queue-max-wait-seconds: %d -> %d", oldCfg.Qoder.QueueMaxWaitSecondsValue(), newCfg.Qoder.QueueMaxWaitSecondsValue()))
+	}
+	if oldCfg.Qoder.QueueBudgetSecondsValue() != newCfg.Qoder.QueueBudgetSecondsValue() {
+		changes = append(changes, fmt.Sprintf("qoder.queue-budget-seconds: %d -> %d", oldCfg.Qoder.QueueBudgetSecondsValue(), newCfg.Qoder.QueueBudgetSecondsValue()))
+	}
+	if oldCfg.Qoder.QueueJitterSecondsValue() != newCfg.Qoder.QueueJitterSecondsValue() {
+		changes = append(changes, fmt.Sprintf("qoder.queue-jitter-seconds: %d -> %d", oldCfg.Qoder.QueueJitterSecondsValue(), newCfg.Qoder.QueueJitterSecondsValue()))
+	}
+	if oldCfg.Qoder.QueueWaitModeValue() != newCfg.Qoder.QueueWaitModeValue() {
+		changes = append(changes, fmt.Sprintf("qoder.queue-wait-mode: %s -> %s", oldCfg.Qoder.QueueWaitModeValue(), newCfg.Qoder.QueueWaitModeValue()))
+	}
+	if oldCfg.Qoder.ToolResultKeepCharsValue() != newCfg.Qoder.ToolResultKeepCharsValue() {
+		changes = append(changes, fmt.Sprintf("qoder.tool-result-keep-chars: %d -> %d", oldCfg.Qoder.ToolResultKeepCharsValue(), newCfg.Qoder.ToolResultKeepCharsValue()))
+	}
+	if oldCfg.Qoder.ToolResultKeepTailValue() != newCfg.Qoder.ToolResultKeepTailValue() {
+		changes = append(changes, fmt.Sprintf("qoder.tool-result-keep-tail: %d -> %d", oldCfg.Qoder.ToolResultKeepTailValue(), newCfg.Qoder.ToolResultKeepTailValue()))
+	}
+	if oldCfg.Qoder.StructuredToolHistoryMode() != newCfg.Qoder.StructuredToolHistoryMode() {
+		changes = append(changes, fmt.Sprintf("qoder.structured-tool-history: %s -> %s", oldCfg.Qoder.StructuredToolHistoryMode(), newCfg.Qoder.StructuredToolHistoryMode()))
+	}
+	if oldCfg.Qoder.MaxRequestBodyMBValue() != newCfg.Qoder.MaxRequestBodyMBValue() {
+		changes = append(changes, fmt.Sprintf("qoder.max-request-body-mb: %g -> %g", oldCfg.Qoder.MaxRequestBodyMBValue(), newCfg.Qoder.MaxRequestBodyMBValue()))
+	}
+	if oldCfg.Qoder.PacingMaxConcurrencyValue() != newCfg.Qoder.PacingMaxConcurrencyValue() {
+		changes = append(changes, fmt.Sprintf("qoder.pacing-max-concurrency: %d -> %d", oldCfg.Qoder.PacingMaxConcurrencyValue(), newCfg.Qoder.PacingMaxConcurrencyValue()))
+	}
+	if oldCfg.Qoder.PacingMinGapMsValue() != newCfg.Qoder.PacingMinGapMsValue() {
+		changes = append(changes, fmt.Sprintf("qoder.pacing-min-gap-ms: %d -> %d", oldCfg.Qoder.PacingMinGapMsValue(), newCfg.Qoder.PacingMinGapMsValue()))
 	}
 
 	if oldCfg.Routing.Strategy != newCfg.Routing.Strategy {
@@ -225,6 +261,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			}
 			if o.Websockets != n.Websockets {
 				changes = append(changes, fmt.Sprintf("codex[%d].websockets: %t -> %t", i, o.Websockets, n.Websockets))
+			}
+			if o.HTTPToWebsockets != n.HTTPToWebsockets {
+				changes = append(changes, fmt.Sprintf("codex[%d].http-to-websockets: %t -> %t", i, o.HTTPToWebsockets, n.HTTPToWebsockets))
 			}
 			if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
 				changes = append(changes, fmt.Sprintf("codex[%d].api-key: updated", i))

@@ -67,6 +67,7 @@ func TestApplyOAuthModelAlias_PortedProvidersRename(t *testing.T) {
 		{provider: "devin", name: "swe-1-7", alias: "devin-swe"},
 		{provider: "freebuff", name: "claude-sonnet-4-5", alias: "fb-sonnet"},
 		{provider: "alysis", name: "deepseek-v4-flash", alias: "ds-flash"},
+		{provider: "qwenwork", name: "glm-5.4", alias: "qw-glm"},
 	}
 
 	for _, tt := range cases {

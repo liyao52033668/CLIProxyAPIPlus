@@ -526,6 +526,9 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	if opts.Alt == "responses/compact" {
 		return e.CodexExecutor.executeCompact(ctx, auth, req, opts)
 	}
+	if errVideo := unsupportedCodexVideoPartError(opts.SourceFormat, req.Payload); errVideo != nil {
+		return resp, errVideo
+	}
 
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	apiKey, baseURL := codexCreds(auth)
@@ -556,6 +559,9 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
 	body = helps.ApplyPayloadConfigWithRequestForExecutor(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", body, originalTranslated, requestedModel, requestPath, opts.Headers)
+	if shouldNormalizeCodexInputAudioToDataURL(baseURL) {
+		body = helps.NormalizeCodexInputAudio(body)
+	}
 	body, _ = sjson.SetBytes(body, "model", baseModel)
 	body, _ = sjson.SetBytes(body, "stream", true)
 	body, _ = sjson.DeleteBytes(body, "prompt_cache_retention")
@@ -785,6 +791,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
 	}
+	if errVideo := unsupportedCodexVideoPartError(opts.SourceFormat, req.Payload); errVideo != nil {
+		return nil, errVideo
+	}
 
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	apiKey, baseURL := codexCreds(auth)
@@ -797,7 +806,13 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("codex")
-	body := req.Payload
+	originalPayloadSource := req.Payload
+	if len(opts.OriginalRequest) > 0 {
+		originalPayloadSource = opts.OriginalRequest
+	}
+	originalPayload := originalPayloadSource
+	originalTranslated := sdktranslator.TranslateRequest(from, to, baseModel, originalPayload, true)
+	body := sdktranslator.TranslateRequest(from, to, baseModel, req.Payload, true)
 
 	body, err = thinking.ApplyThinking(body, req.Model, from.String(), to.String(), e.Identifier())
 	if err != nil {
@@ -808,7 +823,17 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	body = normalizeCodexOutputBudget(body)
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
-	body = helps.ApplyPayloadConfigWithRequestForExecutor(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", body, body, requestedModel, requestPath, opts.Headers)
+	body = helps.ApplyPayloadConfigWithRequestForExecutor(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", body, originalTranslated, requestedModel, requestPath, opts.Headers)
+	if shouldNormalizeCodexInputAudioToDataURL(baseURL) {
+		body = helps.NormalizeCodexInputAudio(body)
+	}
+	if !cliproxyexecutor.DownstreamWebsocket(ctx) {
+		body, _ = sjson.DeleteBytes(body, "previous_response_id")
+	}
+	body, _ = sjson.DeleteBytes(body, "prompt_cache_retention")
+	body, _ = sjson.DeleteBytes(body, "safety_identifier")
+	body, _ = sjson.DeleteBytes(body, "stream_options")
+	body, _ = sjson.SetBytes(body, "model", baseModel)
 	body = ensureWebSearchToolForHistory(body, opts.Headers)
 	body = normalizeCodexInstructions(body)
 	if shouldInjectCodexImageGeneration(e.cfg, auth) {
@@ -1102,7 +1127,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			}
 
 			line := encodeCodexWebsocketAsSSE(payload)
-			chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, body, body, line, &param)
+			chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, originalPayload, body, line, &param)
 			for i := range chunks {
 				if !send(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
 					terminateReason = "context_done"
@@ -1732,10 +1757,22 @@ type statusErrWithHeaders struct {
 }
 
 func (e statusErrWithHeaders) Headers() http.Header {
-	if e.headers == nil {
-		return nil
+	var merged http.Header
+	if e.headers != nil {
+		merged = e.headers.Clone()
 	}
-	return e.headers.Clone()
+	if base := e.statusErr.Headers(); len(base) > 0 {
+		if merged == nil {
+			merged = base
+		} else {
+			for k, vals := range base {
+				if strings.TrimSpace(merged.Get(k)) == "" && len(vals) > 0 {
+					merged[k] = append([]string(nil), vals...)
+				}
+			}
+		}
+	}
+	return merged
 }
 
 func parseCodexWebsocketError(payload []byte) (error, bool) {
@@ -1759,22 +1796,25 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
 	headers := parseCodexWebsocketErrorHeaders(payload)
-	isUsageLimit := isCodexUsageLimitError(out)
-	transientCapacity := !isUsageLimit && isCodexTransientCapacityError(out)
+	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
+	errCode := status
+	if transientCapacity || isUsageLimit || isAccountQuota {
+		errCode = http.StatusTooManyRequests
+	}
 	statusError := statusErr{
-		code:               status,
+		code:               errCode,
 		msg:                string(out),
-		credentialScoped:   isUsageLimit && !modelLevelCooling,
-		transientRateLimit: transientCapacity && status == http.StatusTooManyRequests,
+		credentialScoped:   credentialScoped,
+		transientRateLimit: transientCapacity && errCode == http.StatusTooManyRequests,
 	}
 	// Hint precedence: the quota body reset wins, then the connection-limit
 	// immediate-retry contract, then the generic Retry-After header.
-	if retryAfter := parseCodexRetryAfter(status, out, time.Now()); retryAfter != nil {
+	if retryAfter := parseCodexRetryAfter(errCode, out, time.Now()); retryAfter != nil {
 		statusError.retryAfter = retryAfter
 	} else if isCodexWebsocketConnectionLimitError(payload) {
 		retryAfter := time.Duration(0)
 		statusError.retryAfter = &retryAfter
-	} else if status == http.StatusTooManyRequests {
+	} else if errCode == http.StatusTooManyRequests {
 		if retryAfter := parseRetryAfterHeader(headers, time.Now()); retryAfter != nil {
 			statusError.retryAfter = retryAfter
 		}
@@ -2394,11 +2434,11 @@ func CloseCodexWebsocketSessionsForAuthID(authID string, reason string) {
 	}
 }
 
-// CodexAutoExecutor routes Codex requests to the websocket transport only when:
-//  1. The downstream transport is websocket, and
-//  2. The selected auth enables websockets.
+// CodexAutoExecutor routes Codex requests to the websocket transport when:
+//  1. The downstream transport is websocket and the selected auth enables websockets, or
+//  2. The downstream transport is non-websocket (HTTP) and the selected auth enables http_to_websockets.
 //
-// For non-websocket downstream requests, it always uses the legacy HTTP implementation.
+// Otherwise it uses the HTTP CodexExecutor implementation.
 type CodexAutoExecutor struct {
 	httpExec *CodexExecutor
 	wsExec   *CodexWebsocketsExecutor
@@ -2431,7 +2471,7 @@ func (e *CodexAutoExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 	if e == nil || e.httpExec == nil || e.wsExec == nil {
 		return cliproxyexecutor.Response{}, fmt.Errorf("codex auto executor: executor is nil")
 	}
-	if cliproxyexecutor.DownstreamWebsocket(ctx) && codexWebsocketsEnabled(auth) {
+	if codexShouldUseWebsockets(ctx, auth, opts) {
 		return e.wsExec.Execute(ctx, auth, req, opts)
 	}
 	return e.httpExec.Execute(ctx, auth, req, opts)
@@ -2441,10 +2481,20 @@ func (e *CodexAutoExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 	if e == nil || e.httpExec == nil || e.wsExec == nil {
 		return nil, fmt.Errorf("codex auto executor: executor is nil")
 	}
-	if cliproxyexecutor.DownstreamWebsocket(ctx) && codexWebsocketsEnabled(auth) {
+	if codexShouldUseWebsockets(ctx, auth, opts) {
 		return e.wsExec.ExecuteStream(ctx, auth, req, opts)
 	}
 	return e.httpExec.ExecuteStream(ctx, auth, req, opts)
+}
+
+func codexShouldUseWebsockets(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
+	if isCodexOpenAIImageRequest(opts) || opts.Alt == "responses/compact" {
+		return false
+	}
+	if cliproxyexecutor.DownstreamWebsocket(ctx) {
+		return codexWebsocketsEnabled(auth)
+	}
+	return codexHTTPToWebsocketsEnabled(auth)
 }
 
 func (e *CodexAutoExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
@@ -2490,11 +2540,19 @@ func (e *CodexAutoExecutor) UpstreamDisconnectChan(sessionID string) <-chan erro
 }
 
 func codexWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
+	return codexAuthBoolFlag(auth, "websockets")
+}
+
+func codexHTTPToWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
+	return codexAuthBoolFlag(auth, cliproxyauth.AttributeHTTPToWebsockets)
+}
+
+func codexAuthBoolFlag(auth *cliproxyauth.Auth, key string) bool {
 	if auth == nil {
 		return false
 	}
 	if len(auth.Attributes) > 0 {
-		if raw := strings.TrimSpace(auth.Attributes["websockets"]); raw != "" {
+		if raw := strings.TrimSpace(auth.Attributes[key]); raw != "" {
 			parsed, errParse := strconv.ParseBool(raw)
 			if errParse == nil {
 				return parsed
@@ -2504,7 +2562,7 @@ func codexWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
 	if len(auth.Metadata) == 0 {
 		return false
 	}
-	raw, ok := auth.Metadata["websockets"]
+	raw, ok := auth.Metadata[key]
 	if !ok || raw == nil {
 		return false
 	}

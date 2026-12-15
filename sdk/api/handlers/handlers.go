@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
@@ -198,7 +199,11 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 		code = "invalid_api_key"
 	case http.StatusForbidden:
 		errType = "permission_error"
-		code = "insufficient_quota"
+		if clienterror.IsDevinContentPolicyError(status, err) || clienterror.IsDevinContentPolicyText(errText) {
+			code = "unauthorized_client"
+		} else {
+			code = "insufficient_quota"
+		}
 	case http.StatusTooManyRequests:
 		errType = "rate_limit_error"
 		code = "rate_limit_exceeded"
@@ -1255,7 +1260,12 @@ func enrichAuthSelectionError(err error, providers []string, model string) error
 	if baseMessage == "" {
 		baseMessage = "no auth available"
 	}
-	detail := fmt.Sprintf("%s (providers=%s, model=%s)", baseMessage, providerText, modelText)
+	blockingSummary := coreauth.AuthUnavailableBlockingSummary(err)
+	contextDetail := fmt.Sprintf("providers=%s, model=%s", providerText, modelText)
+	if blockingSummary != "" && !strings.Contains(baseMessage, blockingSummary) {
+		contextDetail += "; blocked: " + blockingSummary
+	}
+	detail := fmt.Sprintf("%s (%s)", baseMessage, contextDetail)
 
 	// Clarify the most common alias confusion between Anthropic route names and internal provider keys.
 	if strings.Contains(","+providerText+",", ",claude,") {

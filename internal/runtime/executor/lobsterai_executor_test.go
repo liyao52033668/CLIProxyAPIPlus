@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
@@ -615,5 +617,131 @@ func TestFetchLobsterAIModelsFallsBackOnFetchFailure(t *testing.T) {
 	models := FetchLobsterAIModels(context.Background(), lobsterAITestAuth(server.URL), &config.Config{})
 	if len(models) != len(registry.GetLobsterAIModels()) {
 		t.Fatalf("model count = %d, want the static catalog after a failed fetch", len(models))
+	}
+}
+
+// collectLobsterAIStream runs ExecuteStream against an upstream fixture that
+// replays body verbatim and returns the forwarded payloads plus any error chunk.
+func collectLobsterAIStream(t *testing.T, body string) (string, error) {
+	t.Helper()
+	return collectLobsterAIStreamFor(t, body, sdktranslator.FormatClaude)
+}
+func collectLobsterAIStreamFor(t *testing.T, body string, format sdktranslator.Format) (string, error) {
+	t.Helper()
+	allowLoopbackBaseURLForTest(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertLobsterAIUpstreamAuth(t, r)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+
+	executor := NewLobsterAIExecutor(&config.Config{})
+	auth := lobsterAITestAuth(server.URL)
+	request := []byte(`{"model":"glm-5","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if format == sdktranslator.FormatOpenAIResponse {
+		request = []byte(`{"model":"glm-5","input":"hi","stream":true}`)
+	}
+	result, errStream := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "glm-5",
+		Payload: request,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    format,
+		ResponseFormat:  format,
+		OriginalRequest: request,
+		Stream:          true,
+	})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream: %v", errStream)
+	}
+
+	var output bytes.Buffer
+	var streamErr error
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			streamErr = chunk.Err
+			continue
+		}
+		output.Write(chunk.Payload)
+	}
+	return output.String(), streamErr
+}
+
+// TestLobsterAIStreamClaudeTerminatorReachesTranslator covers the reported
+// "upstream stream closed before message_stop" failure: the upstream [DONE]
+// marker must reach the translator so Claude clients receive message_stop.
+func TestLobsterAIStreamClaudeTerminatorReachesTranslator(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"id":"c1","model":"glm-5","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}`,
+		"",
+		`data: {"id":"c1","model":"glm-5","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"",
+		`data: [DONE]`,
+		"",
+	}, "\n")
+
+	output, streamErr := collectLobsterAIStream(t, body)
+	if streamErr != nil {
+		t.Fatalf("unexpected stream error: %v", streamErr)
+	}
+	if !strings.Contains(output, "message_stop") {
+		t.Fatalf("Claude stream missing message_stop: %q", output)
+	}
+	if !strings.Contains(output, "content_block_delta") || !strings.Contains(output, "hi") {
+		t.Fatalf("Claude stream missing the content delta: %q", output)
+	}
+}
+
+// TestLobsterAIStreamClaudeCompletesWithoutUpstreamDone covers relays that close
+// the SSE connection after finish_reason without sending [DONE].
+func TestLobsterAIStreamClaudeCompletesWithoutUpstreamDone(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"id":"c2","model":"glm-5","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}`,
+		"",
+		`data: {"id":"c2","model":"glm-5","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"",
+	}, "\n")
+
+	output, streamErr := collectLobsterAIStream(t, body)
+	if streamErr != nil {
+		t.Fatalf("unexpected stream error: %v", streamErr)
+	}
+	if !strings.Contains(output, "message_stop") {
+		t.Fatalf("completed Claude stream missing synthesized message_stop: %q", output)
+	}
+}
+
+// TestLobsterAIStreamClaudeTruncatedFailsStream covers a clean EOF that never
+// carried a finish_reason: the truncation must surface as an error instead of a
+// silently unterminated Claude stream.
+func TestLobsterAIStreamClaudeTruncatedFailsStream(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"id":"c3","model":"glm-5","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}`,
+		"",
+	}, "\n")
+
+	output, streamErr := collectLobsterAIStream(t, body)
+	if streamErr == nil {
+		t.Fatalf("expected a truncation error, got none; output=%q", output)
+	}
+	if !strings.Contains(streamErr.Error(), "finish_reason") {
+		t.Fatalf("truncation error = %q, want it to mention finish_reason", streamErr)
+	}
+	if strings.Contains(output, "message_stop") {
+		t.Fatalf("truncated Claude stream must not synthesize message_stop: %q", output)
+	}
+}
+
+func TestLobsterAIResponsesCleanEOF(t *testing.T) {
+	const first = `data: {"id":"c4","model":"glm-5","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}` + "\n\n"
+	const last = `data: {"id":"c4","model":"glm-5","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+	output, err := collectLobsterAIStreamFor(t, first+last, sdktranslator.FormatOpenAIResponse)
+	if err != nil || strings.Count(output, `"type":"response.completed"`) != 1 {
+		t.Fatalf("completed stream: %s, err=%v", output, err)
+	}
+	output, err = collectLobsterAIStreamFor(t, first, sdktranslator.FormatOpenAIResponse)
+	if err == nil || strings.Contains(output, "response.completed") {
+		t.Fatalf("truncated stream: %s, err=%v", output, err)
 	}
 }

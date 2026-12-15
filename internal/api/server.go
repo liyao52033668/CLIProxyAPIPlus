@@ -45,6 +45,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/managementasset"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/redisqueue"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/usage/keeper/service"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
@@ -518,7 +519,7 @@ func (s *Server) setupRoutes() {
 			return
 		}
 
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "qoder": executor.QoderHealthSnapshot()})
 	}
 	s.engine.GET("/healthz", healthzHandler)
 	s.engine.HEAD("/healthz", healthzHandler)
@@ -1079,6 +1080,7 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/copilot-quota", s.mgmt.GetCopilotQuota)
 		mgmt.GET("/kiro-quota", s.mgmt.GetKiroQuota)
 		mgmt.GET("/lobsterai-quota", s.mgmt.GetLobsterAIQuota)
+		mgmt.GET("/qwenwork-quota", s.mgmt.GetQwenworkQuota)
 		s.mgmt.StartKiroQuotaRefresher()
 
 		mgmt.GET("/api-keys", secretExport, s.mgmt.GetAPIKeys)
@@ -1168,6 +1170,7 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/freebuff-auth-url", s.mgmt.RequestFreebuffToken)
 		mgmt.GET("/alysis-auth-url", s.mgmt.RequestAlysisToken)
 		mgmt.GET("/meta-auth-url", s.mgmt.RequestMetaToken)
+		mgmt.GET("/qwenwork-auth-url", s.mgmt.RequestQwenworkToken)
 
 		mgmt.GET("/oauth-excluded-models", s.mgmt.GetOAuthExcludedModels)
 		mgmt.PUT("/oauth-excluded-models", s.mgmt.PutOAuthExcludedModels)
@@ -1222,6 +1225,8 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/github-auth-url", s.mgmt.RequestGitHubToken)
 		mgmt.GET("/qoder-auth-url", s.mgmt.RequestQoderToken)
 		mgmt.POST("/qoder-auth-url", s.mgmt.RequestQoderPATToken)
+		mgmt.GET("/qoder-campaigns", s.mgmt.GetQoderCampaigns)
+		mgmt.POST("/qoder-checkin", s.mgmt.PostQoderCheckin)
 		mgmt.GET("/codebuddy-auth-url", s.mgmt.RequestCodeBuddyToken)
 		mgmt.GET("/codebuddy-ai-auth-url", s.mgmt.RequestCodeBuddyAIToken)
 		mgmt.GET("/codearts-auth-url", s.mgmt.RequestCodeArtsToken)

@@ -1,11 +1,15 @@
 package executor
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
 	"testing"
 
 	kiroauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/kiro"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/usage"
 )
 
 func TestBuildKiroEndpointConfigs(t *testing.T) {
@@ -598,5 +602,242 @@ func TestMapModelToKiro_MapsClaudeOpus47Variants(t *testing.T) {
 				t.Fatalf("mapModelToKiro(%q) = %q, want %q", tt.model, got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestIsKiroUnsupportedClientVersionError(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{
+			name: "matches upstream Kiro version rejection",
+			body: `{"message":"This version of Kiro is no longer supported. Please update to the latest version of Kiro to continue.","reason":"FEATURE_NOT_SUPPORTED"}`,
+			want: true,
+		},
+		{
+			name: "ignores unrelated FEATURE_NOT_SUPPORTED",
+			body: `{"message":"Requested capability is disabled for this tier.","reason":"FEATURE_NOT_SUPPORTED"}`,
+			want: false,
+		},
+		{
+			name: "ignores suspended account error",
+			body: `{"message":"Account SUSPENDED","reason":"ACCESS_DENIED"}`,
+			want: false,
+		},
+		{
+			name: "ignores token expired error",
+			body: `{"message":"The bearer token has expired","reason":"UNAUTHORIZED"}`,
+			want: false,
+		},
+		{
+			name: "ignores empty body",
+			body: "",
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isKiroUnsupportedClientVersionError(tt.body); got != tt.want {
+				t.Fatalf("isKiroUnsupportedClientVersionError(%q) = %v, want %v", tt.body, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestApplyKiroTokenUsagePreservesCacheFields(t *testing.T) {
+	detail := usage.Detail{}
+	updated, hasPreciseInput := helps.ApplyKiroTokenUsage(&detail, map[string]interface{}{
+		"outputTokens":          float64(12),
+		"totalTokens":           float64(5000),
+		"uncachedInputTokens":   float64(290),
+		"cacheReadInputTokens":  float64(3822),
+		"cacheWriteInputTokens": float64(17),
+	})
+	if !updated || !hasPreciseInput {
+		t.Fatalf("applyKiroTokenUsage = (%v, %v), want (true, true)", updated, hasPreciseInput)
+	}
+	if detail.InputTokens != 290 || detail.OutputTokens != 12 {
+		t.Fatalf("input/output = %d/%d, want 290/12", detail.InputTokens, detail.OutputTokens)
+	}
+	if detail.CacheReadTokens != 3822 || detail.CacheCreationTokens != 17 {
+		t.Fatalf("cache read/creation = %d/%d, want 3822/17", detail.CacheReadTokens, detail.CacheCreationTokens)
+	}
+	if detail.CachedTokens != 3822 {
+		t.Fatalf("CachedTokens = %d, want 3822", detail.CachedTokens)
+	}
+	if detail.TotalTokens != 5000 {
+		t.Fatalf("TotalTokens = %d, want upstream total 5000", detail.TotalTokens)
+	}
+}
+
+func TestApplyKiroTokenUsageOutputOnlyDoesNotMarkPreciseInput(t *testing.T) {
+	detail := usage.Detail{}
+	updated, hasPreciseInput := helps.ApplyKiroTokenUsage(&detail, map[string]interface{}{
+		"outputTokens": float64(42),
+	})
+	if !updated || hasPreciseInput {
+		t.Fatalf("applyKiroTokenUsage(outputOnly) = (%v, %v), want (true, false)", updated, hasPreciseInput)
+	}
+	if detail.OutputTokens != 42 {
+		t.Fatalf("OutputTokens = %d, want 42", detail.OutputTokens)
+	}
+	// Context usage percentage fallback must still run when only outputTokens was reported.
+	if got, ok := applyKiroContextUsageFallback(&detail, 10, hasPreciseInput); !ok || got != 20000 {
+		t.Fatalf("applyKiroContextUsageFallback() = (%d, %v), want (20000, true)", got, ok)
+	}
+	if detail.TotalTokens != 0 {
+		t.Fatalf("TotalTokens = %d, want 0 before finalizeKiroUsageTotal", detail.TotalTokens)
+	}
+	finalizeKiroUsageTotal(&detail)
+	if detail.TotalTokens != 20042 {
+		t.Fatalf("TotalTokens = %d, want 20042", detail.TotalTokens)
+	}
+}
+
+func TestFinalizeKiroUsageTotalIncludesCacheBreakdown(t *testing.T) {
+	detail := usage.Detail{
+		InputTokens:         290,
+		OutputTokens:        12,
+		CacheReadTokens:     3822,
+		CacheCreationTokens: 17,
+	}
+	finalizeKiroUsageTotal(&detail)
+	if detail.TotalTokens != 4141 {
+		t.Fatalf("TotalTokens = %d, want 4141", detail.TotalTokens)
+	}
+	// An explicit upstream total must be preserved.
+	explicit := usage.Detail{InputTokens: 1, OutputTokens: 1, TotalTokens: 99}
+	finalizeKiroUsageTotal(&explicit)
+	if explicit.TotalTokens != 99 {
+		t.Fatalf("explicit TotalTokens overwritten to %d", explicit.TotalTokens)
+	}
+}
+
+func TestApplyKiroContextUsageFallbackSkippedWithPreciseUsage(t *testing.T) {
+	detail := usage.Detail{InputTokens: 100}
+	if got, ok := applyKiroContextUsageFallback(&detail, 50, true); ok || got != 0 {
+		t.Fatalf("precise usage should skip fallback: got=%d ok=%v", got, ok)
+	}
+	if detail.InputTokens != 100 {
+		t.Fatalf("precise input changed to %d", detail.InputTokens)
+	}
+
+	approx := usage.Detail{InputTokens: 1}
+	if got, ok := applyKiroContextUsageFallback(&approx, 10, false); !ok || got != 20000 {
+		t.Fatalf("fallback = %d/%v, want 20000/true", got, ok)
+	}
+	// Must not freeze TotalTokens before caller estimates OutputTokens.
+	if approx.TotalTokens != 0 {
+		t.Fatalf("approx.TotalTokens = %d, want 0 before caller finalizes total", approx.TotalTokens)
+	}
+	approx.OutputTokens = 55
+	finalizeKiroUsageTotal(&approx)
+	if approx.TotalTokens != 20055 {
+		t.Fatalf("approx.TotalTokens = %d, want 20055", approx.TotalTokens)
+	}
+}
+
+func buildTestKiroEventFrame(eventType string, payload []byte) []byte {
+	var headers bytes.Buffer
+	name := ":event-type"
+	headers.WriteByte(byte(len(name)))
+	headers.WriteString(name)
+	headers.WriteByte(7) // string header type
+	_ = binary.Write(&headers, binary.BigEndian, uint16(len(eventType)))
+	headers.WriteString(eventType)
+
+	totalLen := uint32(12 + headers.Len() + len(payload) + 4)
+	var frame bytes.Buffer
+	_ = binary.Write(&frame, binary.BigEndian, totalLen)
+	_ = binary.Write(&frame, binary.BigEndian, uint32(headers.Len()))
+	_ = binary.Write(&frame, binary.BigEndian, uint32(0)) // prelude CRC (unused)
+	frame.Write(headers.Bytes())
+	frame.Write(payload)
+	_ = binary.Write(&frame, binary.BigEndian, uint32(0)) // message CRC (unused)
+	return frame.Bytes()
+}
+
+func TestKiroParseEventStreamFullCacheHitAndContextFallback(t *testing.T) {
+	exec := &KiroExecutor{}
+
+	// Case 1: 100% cache hit (uncachedInputTokens=0, cacheReadInputTokens=4000)
+	// followed by a legacy inputTokens field must NOT double-count cached tokens.
+	var stream1 bytes.Buffer
+	stream1.Write(buildTestKiroEventFrame("assistantResponseEvent", []byte(`{"content":"hello"}`)))
+	stream1.Write(buildTestKiroEventFrame("messageMetadataEvent", []byte(`{
+		"tokenUsage": {"uncachedInputTokens": 0, "cacheReadInputTokens": 4000, "outputTokens": 10},
+		"inputTokens": 4000
+	}`)))
+	stream1.Write(buildTestKiroEventFrame("usageEvent", []byte(`{"inputTokens": 4000}`)))
+
+	_, _, u1, _, err := exec.parseEventStream(&stream1)
+	if err != nil {
+		t.Fatalf("parseEventStream(cache hit) error = %v", err)
+	}
+	if u1.InputTokens != 0 || u1.CacheReadTokens != 4000 || u1.OutputTokens != 10 {
+		t.Fatalf("cache-hit usage = %+v, want input=0 cacheRead=4000 output=10", u1)
+	}
+	if !kiroHasInputUsage(u1) {
+		t.Fatal("kiroHasInputUsage() = false for 100% cache hit, want true")
+	}
+
+	// Case 2: Only outputTokens + contextUsagePercentage reported -> context fallback
+	// populates InputTokens without prematurely freezing TotalTokens.
+	var stream2 bytes.Buffer
+	stream2.Write(buildTestKiroEventFrame("assistantResponseEvent", []byte(`{"content":"world"}`)))
+	stream2.Write(buildTestKiroEventFrame("messageMetadataEvent", []byte(`{
+		"tokenUsage": {"contextUsagePercentage": 5}
+	}`)))
+
+	_, _, u2, _, err := exec.parseEventStream(&stream2)
+	if err != nil {
+		t.Fatalf("parseEventStream(context fallback) error = %v", err)
+	}
+	if u2.InputTokens != 10000 {
+		t.Fatalf("u2.InputTokens = %d, want 10000", u2.InputTokens)
+	}
+	if u2.TotalTokens != 0 {
+		t.Fatalf("u2.TotalTokens = %d, want 0 so caller can estimate OutputTokens before finalizing", u2.TotalTokens)
+	}
+	u2.OutputTokens = 25
+	finalizeKiroUsageTotal(&u2)
+	if u2.TotalTokens != 10025 {
+		t.Fatalf("u2.TotalTokens = %d, want 10025", u2.TotalTokens)
+	}
+}
+
+func TestKiroUsagePreciseFieldsSurviveCompatibilityEvents(t *testing.T) {
+	for _, eventType := range []string{"supplementaryWebLinksEvent", "usageEvent", "unrecognizedEvent"} {
+		t.Run(eventType, func(t *testing.T) {
+			var stream bytes.Buffer
+			stream.Write(buildTestKiroEventFrame("assistantResponseEvent", []byte(`{"content":"hello"}`)))
+			stream.Write(buildTestKiroEventFrame("metadataEvent", []byte(`{"tokenUsage":{"uncachedInputTokens":100,"cacheReadInputTokens":900,"outputTokens":0}}`)))
+			stream.Write(buildTestKiroEventFrame(eventType, []byte(`{"inputTokens":1000,"outputTokens":42,"usage":{"prompt_tokens":1000}}`)))
+			_, _, got, _, err := (&KiroExecutor{}).parseEventStream(&stream)
+			if err != nil || got.InputTokens != 100 || got.CacheReadTokens != 900 || got.OutputTokens != 0 {
+				t.Fatalf("got %+v, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestKiroUsageCacheOnlyAndExplicitZero(t *testing.T) {
+	var stats helps.KiroUsageState
+	got := usage.Detail{InputTokens: 10000}
+	stats.Observe(&got, map[string]any{"tokenUsage": map[string]any{"cacheReadInputTokens": 10000, "outputTokens": 100}})
+	stats.Observe(&got, map[string]any{"usage": map[string]any{"input_tokens": 10000}})
+	finalizeKiroUsageTotal(&got)
+	if got.InputTokens != 0 || got.TotalTokens != 10100 {
+		t.Fatalf("estimated input double counted: %+v", got)
+	}
+	stats = helps.KiroUsageState{}
+	got = usage.Detail{}
+	stats.Observe(&got, map[string]any{"tokenUsage": map[string]any{"uncachedInputTokens": 0, "outputTokens": 0}})
+	stats.Observe(&got, map[string]any{"tokenUsage": map[string]any{"cacheWriteInputTokens": 23}})
+	if !stats.HasInput || !stats.HasOutput || got.CachedTokens != 0 || got.CacheCreationTokens != 23 {
+		t.Fatalf("explicit zero or cache write lost: %+v, %+v", stats, got)
 	}
 }

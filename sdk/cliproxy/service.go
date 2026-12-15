@@ -608,6 +608,8 @@ func (s *Service) ensureExecutorsForAuthWithMode(a *coreauth.Auth, forceReplace 
 		s.coreManager.RegisterExecutor(executor.NewLobsterAIExecutor(s.cfg))
 	case "alysis":
 		s.coreManager.RegisterExecutor(executor.NewAlysisExecutor(s.cfg))
+	case "qwenwork":
+		s.coreManager.RegisterExecutor(executor.NewQwenworkExecutor(s.cfg))
 	case "meta":
 		s.coreManager.RegisterExecutor(executor.NewMetaExecutor(s.cfg))
 	case "qoder":
@@ -1625,6 +1627,8 @@ func (s *Service) registerModelsForAuth(a *coreauth.Auth) {
 		models = executor.FetchAlysisModels(ctx, a, s.cfg)
 	case "meta":
 		models = registry.GetMetaModels()
+	case "qwenwork":
+		models = registry.GetQwenworkModels()
 	case "qoder":
 		catalog := fetchQoderCatalog(context.Background(), a, s.cfg)
 		if len(catalog.Models) > 0 {

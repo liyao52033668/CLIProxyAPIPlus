@@ -16,14 +16,15 @@ import (
 )
 
 type claudeToResponsesState struct {
-	Seq          int
-	ResponseID   string
-	CreatedAt    int64
-	CurrentMsgID string
-	CurrentFCID  string
-	InTextBlock  bool
-	InFuncBlock  bool
-	FuncArgsBuf  map[int]*strings.Builder // index -> args
+	Seq              int
+	ResponseID       string
+	CreatedAt        int64
+	CurrentMsgID     string
+	CurrentFCID      string
+	InTextBlock      bool
+	InFuncBlock      bool
+	FuncArgsBuf      map[int]*strings.Builder // index -> args
+	FuncInitialInput map[int]string
 	// function call bookkeeping for output aggregation
 	FuncNames   map[int]string // index -> function name
 	FuncCallIDs map[int]string // index -> call id
@@ -207,6 +208,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			st.ReasoningItemID = ""
 			st.ReasoningIndex = 0
 			st.ReasoningPartAdded = false
+			st.FuncInitialInput = make(map[int]string)
 			st.FuncArgsBuf = make(map[int]*strings.Builder)
 			st.FuncNames = make(map[int]string)
 			st.FuncCallIDs = make(map[int]string)
@@ -269,6 +271,11 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			if st.FuncCustom == nil {
 				st.FuncCustom = make(map[int]bool)
 			}
+
+			if st.FuncInitialInput == nil {
+				st.FuncInitialInput = make(map[int]string)
+			}
+			st.FuncInitialInput[idx] = initialClaudeToolArguments(cb)
 			st.FuncCustom[idx] = isCustomTool
 			isToolSearch := isToolSearchToolName(requestForToolMetadata, name)
 			var item []byte
@@ -426,14 +433,12 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			out = append(out, emitEvent("response.output_item.done", final))
 			st.InTextBlock = false
 		} else if st.InFuncBlock {
-			args := "{}"
-			if st.FuncCustom[idx] {
-				args = ""
+			args := st.FuncInitialInput[idx]
+			if buf := st.FuncArgsBuf[idx]; buf != nil && buf.Len() > 0 {
+				args = buf.String()
 			}
-			if buf := st.FuncArgsBuf[idx]; buf != nil {
-				if buf.Len() > 0 {
-					args = buf.String()
-				}
+			if args == "" && !st.FuncCustom[idx] {
+				args = "{}"
 			}
 			if st.FuncItemAdded[idx] {
 				// The tool_search_call item replaces the function_call pair.
@@ -665,6 +670,9 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 				if b := st.FuncArgsBuf[idx]; b != nil {
 					args = b.String()
 				}
+				if args == "" {
+					args = st.FuncInitialInput[idx]
+				}
 				callID := st.FuncCallIDs[idx]
 				name := st.FuncNames[idx]
 				if callID == "" && st.CurrentFCID != "" {
@@ -759,11 +767,12 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 
 	// Per-index tool call aggregation
 	type toolState struct {
-		id       string
-		name     string
-		args     strings.Builder
-		itemType string
-		results  []byte
+		initialInput string
+		id           string
+		name         string
+		args         strings.Builder
+		itemType     string
+		results      []byte
 	}
 	toolCalls := make(map[int]*toolState)
 	webSearchByToolID := make(map[string]*toolState)
@@ -802,6 +811,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 					toolCalls[idx].id = currentFCID
 					toolCalls[idx].name = name
 				}
+				toolCalls[idx].initialInput = initialClaudeToolArguments(cb)
 			case "server_tool_use":
 				name := cb.Get("name").String()
 				if name != claudeWebSearchToolName {
@@ -1020,6 +1030,9 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 				continue
 			}
 			args := st.args.String()
+			if args == "" {
+				args = st.initialInput
+			}
 			_, isCustom := customToolNames[st.name]
 			if !isCustom && args == "" {
 				args = "{}"
@@ -1061,4 +1074,14 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 	}
 
 	return out
+}
+
+// The upstream may supply complete arguments in the start event instead of deltas.
+// An empty object is a placeholder, not the contents of a custom tool call.
+func initialClaudeToolArguments(block gjson.Result) string {
+	input := block.Get("input")
+	if !input.IsObject() || len(input.Map()) == 0 {
+		return ""
+	}
+	return input.Raw
 }

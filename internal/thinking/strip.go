@@ -44,7 +44,7 @@ func StripThinkingConfig(body []byte, provider string) []byte {
 		}
 	case "codex", "xai":
 		paths = []string{"reasoning"}
-	case "lobsterai", "freebuff":
+	case "lobsterai", "freebuff", "qwenwork":
 		paths = []string{"reasoning_effort"}
 	case "commandcode":
 		paths = []string{"params.reasoning_effort"}

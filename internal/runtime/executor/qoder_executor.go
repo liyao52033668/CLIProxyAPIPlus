@@ -291,85 +291,72 @@ func (e *QoderExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	body = qoderRestoreReasoningContent(ctx, body)
 
 	contract := fetchQoderModelContract(ctx, auth, e.cfg, baseModel)
-
-	// Build the Qoder-specific request body wrapping the OpenAI messages
-	qoderBody := e.buildQoderRequestBody(body, baseModel, contract)
-
-	url := qoder.ChatBase + qoder.ChatPath + "?" + qoder.ChatQueryExtra
+	qoderBody := e.buildQoderRequestBody(body, baseModel, contract, qoderAuthIDForPacing(auth))
 	qoderBodyJSON, errMarshal := json.Marshal(qoderBody)
 	if errMarshal != nil {
 		return resp, fmt.Errorf("qoder executor: failed to marshal request body: %w", errMarshal)
 	}
+	if errSize := qoderCheckOutboundBodySize(e.cfg, base64.StdEncoding.EncodedLen(len(qoderBodyJSON))); errSize != nil {
+		return resp, errSize
+	}
 	logQoderRequestDiagnostics(baseModel, qoderBody, qoderBodyJSON)
 
-	// Build COSY authenticated request using the upstream SSE transport.
-	httpReq, errReq := e.buildCosyRequest(ctx, auth, url, qoderBodyJSON, true, baseModel, contract)
-	if errReq != nil {
-		return resp, errReq
+	releasePace, errPace := helps.QoderAcquirePacing(ctx, e.cfg, qoderAuthIDForPacing(auth))
+	if errPace != nil {
+		return resp, errPace
 	}
-	util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes)
+	defer releasePace()
 
-	helps.RecordUpstreamRequest(ctx, e.cfg, auth, e.Identifier(), http.MethodPost, url, httpReq.Header.Clone(), qoderBodyJSON)
-
+	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
+	scope := qoderHealthScope(auth, baseModel)
 	retryCfg := qoderDefaultRetryConfig()
-	var lastErr error
+	queueCfg := helps.QoderQueueConfigFrom(e.cfg)
+	queueStart := time.Now()
+	queueRounds := 0
+	transientAttempts := 0
+
 	var data []byte
 	var respHeaders http.Header
+	var lastErr error
 
-	for attempt := 0; attempt < retryCfg.MaxRetries; attempt++ {
-		if attempt > 0 {
-			delay := qoderCalculateRetryDelay(attempt-1, retryCfg)
-			qoderLogRetryAttempt(attempt-1, retryCfg.MaxRetries, lastErr.Error(), delay)
-			time.Sleep(delay)
-			httpReq, errReq = e.buildCosyRequest(ctx, auth, url, qoderBodyJSON, false, baseModel, contract)
-			if errReq != nil {
-				return resp, errReq
-			}
-			util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes)
-		}
-
-		reqBodyBytes, errBody := readHTTPRequestBody(httpReq)
-		if errBody != nil {
-			return resp, errBody
-		}
-		_, data, respHeaders, lastErr = helps.DoJSON(ctx, e.cfg, helps.UpstreamRequest{
-			Provider:       e.Identifier(),
-			Auth:           auth,
-			Method:         http.MethodPost,
-			URL:            url,
-			Headers:        httpReq.Header,
-			Body:           reqBodyBytes,
-			SkipRequestLog: true,
-		})
+	for {
+		data, respHeaders, lastErr = e.qoderChatRequestOnce(ctx, auth, qoderBodyJSON, baseModel, contract, requestedModel, false)
 		if lastErr == nil {
 			break
 		}
-		if ue, ok := lastErr.(helps.UpstreamStatusError); ok {
-			logQoderUpstreamErrorDiagnostics(helps.PayloadRequestedModel(opts, req.Model), req.Model, qoderBodyJSON, ue.Code, "application/json", []byte(ue.Msg))
-			if ue.Code >= 500 && qoderIsRetryableHTTPStatus(ue.Code) {
-				lastErr = statusErr{code: ue.Code, msg: ue.Msg}
-				continue
+		nextErr, retry, wait := qoderDecideRetry(ctx, lastErr, requestedModel, baseModel, e.cfg, qoderBodyJSON, scope, &queueRounds, &transientAttempts, queueStart, queueCfg, retryCfg)
+		if !retry {
+			return resp, nextErr
+		}
+		if wait > 0 {
+			if errSleep := helps.QoderSleep(ctx, wait); errSleep != nil {
+				return resp, errSleep
 			}
-			return resp, statusErr{code: ue.Code, msg: ue.Msg}
 		}
-		if qoderIsRetryableError(lastErr) {
-			continue
-		}
-		return resp, lastErr
 	}
-
 	if lastErr != nil {
 		return resp, lastErr
 	}
 
-	// Parse SSE response to extract the final completion
 	openAIResp, errParse := e.parseQoderSSEToCompletion(data, req.Model)
 	if errParse != nil {
-		return resp, errParse
+		detail := qoderErrorDetail(errParse)
+		helps.QoderLearnMaxTokensLimit(baseModel, detail)
+		return resp, qoderClassifyError(statusCodeOfErr(errParse), detail)
 	}
+	if qoderCompletionEmpty(openAIResp) {
+		reporter.PublishFailure(ctx)
+		return resp, qoderStatusErr(http.StatusBadGateway, qoderEmptyStreamMessage, 0, false, true)
+	}
+	openAIResp, errRecover := qoderRecoverCompletionToolCalls(openAIResp, helps.QoderToolNamesFromBody(body))
+	if errRecover != nil {
+		reporter.PublishFailure(ctx)
+		return resp, errRecover
+	}
+	helps.QoderNoteQueueObservation(scope, helps.QoderQueueSignal{}, true)
+
 	cacheOpenAICompatReasoningTurns(ctx, helps.CaptureOpenAICompatReasoningResponse(openAIResp))
 	reporter.Publish(ctx, helps.ParseOpenAIUsage(openAIResp))
-	// Ensure usage is recorded even if upstream omits usage metadata.
 	reporter.EnsurePublished(ctx)
 
 	var param any
@@ -391,7 +378,6 @@ func (e *QoderExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if err != nil {
 		return nil, err
 	}
-
 	body, err = sjson.SetBytes(body, "stream_options.include_usage", true)
 	if err != nil {
 		return nil, fmt.Errorf("qoder executor: failed to set stream_options in payload: %w", err)
@@ -399,75 +385,60 @@ func (e *QoderExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	body = qoderRestoreReasoningContent(ctx, body)
 
 	contract := fetchQoderModelContract(ctx, auth, e.cfg, baseModel)
-
-	// Build the Qoder-specific request body
-	qoderBody := e.buildQoderRequestBody(body, baseModel, contract)
-
-	url := qoder.ChatBase + qoder.ChatPath + "?" + qoder.ChatQueryExtra
+	qoderBody := e.buildQoderRequestBody(body, baseModel, contract, qoderAuthIDForPacing(auth))
 	qoderBodyJSON, errMarshal := json.Marshal(qoderBody)
 	if errMarshal != nil {
 		return nil, fmt.Errorf("qoder executor: failed to marshal request body: %w", errMarshal)
 	}
+	if errSize := qoderCheckOutboundBodySize(e.cfg, base64.StdEncoding.EncodedLen(len(qoderBodyJSON))); errSize != nil {
+		return nil, errSize
+	}
 	logQoderRequestDiagnostics(baseModel, qoderBody, qoderBodyJSON)
 
-	// Build COSY authenticated request (plain JSON for stream)
-	httpReq, errReq := e.buildCosyRequest(ctx, auth, url, qoderBodyJSON, true, baseModel, contract)
-	if errReq != nil {
-		return nil, errReq
+	releasePace, errPace := helps.QoderAcquirePacing(ctx, e.cfg, qoderAuthIDForPacing(auth))
+	if errPace != nil {
+		return nil, errPace
 	}
-	util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			releasePace()
+		}
+	}()
 
-	helps.RecordUpstreamRequest(ctx, e.cfg, auth, e.Identifier(), http.MethodPost, url, httpReq.Header.Clone(), qoderBodyJSON)
-
-	retryCfg := qoderDefaultRetryConfig()
-	var httpResp *http.Response
-	var lastErr error
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
-	streamAttemptStartedAt := time.Now()
+	scope := qoderHealthScope(auth, baseModel)
+	retryCfg := qoderDefaultRetryConfig()
+	queueCfg := helps.QoderQueueConfigFrom(e.cfg)
+	queueStart := time.Now()
+	queueRounds := 0
+	transientAttempts := 0
 
-	for attempt := 0; attempt < retryCfg.MaxRetries; attempt++ {
-		if attempt > 0 {
-			delay := qoderCalculateRetryDelay(attempt-1, retryCfg)
-			qoderLogRetryAttempt(attempt-1, retryCfg.MaxRetries, lastErr.Error(), delay)
-			time.Sleep(delay)
-			httpReq, errReq = e.buildCosyRequest(ctx, auth, url, qoderBodyJSON, true, baseModel, contract)
-			if errReq != nil {
-				return nil, errReq
-			}
-			util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes)
-		}
-
-		streamAttemptStartedAt = time.Now()
-		reqBodyBytes, errBody := readHTTPRequestBody(httpReq)
-		if errBody != nil {
-			return nil, errBody
-		}
-		httpResp, lastErr = helps.DoStream(ctx, e.cfg, helps.UpstreamRequest{
-			Provider:       e.Identifier(),
-			Auth:           auth,
-			Method:         http.MethodPost,
-			URL:            url,
-			Headers:        httpReq.Header,
-			Body:           reqBodyBytes,
-			SkipRequestLog: true,
-		})
+	var httpResp *http.Response
+	var scanner *bufio.Scanner
+	var bufferedLines [][]byte
+	var lastErr error
+	for {
+		var bootstrapResp *http.Response
+		bootstrapResp, lastErr = e.qoderChatStreamOnce(ctx, auth, qoderBodyJSON, baseModel, contract, requestedModel)
 		if lastErr == nil {
-			break
-		}
-		if ue, ok := lastErr.(helps.UpstreamStatusError); ok {
-			logQoderUpstreamErrorDiagnostics(helps.PayloadRequestedModel(opts, req.Model), req.Model, qoderBodyJSON, ue.Code, "application/json", []byte(ue.Msg))
-			if ue.Code >= 500 && qoderIsRetryableHTTPStatus(ue.Code) {
-				lastErr = statusErr{code: ue.Code, msg: ue.Msg}
-				continue
+			scanner, bufferedLines, lastErr = e.qoderReadStreamBootstrap(req, bootstrapResp)
+			if lastErr == nil {
+				httpResp = bootstrapResp
+				break
 			}
-			return nil, statusErr{code: ue.Code, msg: ue.Msg}
+			qoderCloseHTTPResponse(e.Identifier(), bootstrapResp)
 		}
-		if qoderIsRetryableError(lastErr) {
-			continue
+		nextErr, retry, wait := qoderDecideRetry(ctx, lastErr, requestedModel, baseModel, e.cfg, qoderBodyJSON, scope, &queueRounds, &transientAttempts, queueStart, queueCfg, retryCfg)
+		if !retry {
+			return nil, nextErr
 		}
-		return nil, lastErr
+		if wait > 0 {
+			if errSleep := helps.QoderSleep(ctx, wait); errSleep != nil {
+				return nil, errSleep
+			}
+		}
 	}
-
 	if lastErr != nil {
 		return nil, lastErr
 	}
@@ -475,137 +446,14 @@ func (e *QoderExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, fmt.Errorf("qoder executor: unexpected nil response after retries")
 	}
 
-	out := make(chan cliproxyexecutor.StreamChunk, 16)
-	go func() {
-		defer close(out)
-		defer helps.CloseResponseBody(e.Identifier(), httpResp.Body)
-
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, 1_048_576) // 1MB
-		var param any
-		totalSSELines := 0
-		totalOpenAIChunks := 0
-		totalTranslatedPayloads := 0
-		totalContentChars := 0
-		totalReasoningChars := 0
-		totalToolCallChunks := 0
-		lastFinishReason := ""
-		var streamErr error
-
-		// Stateful thinking content cleaner to track truncated thinking across chunks
-		thinkingCleaner := newQoderThinkingCleaner()
-		// Accumulates reasoning/tool-call IDs so thinking-mode follow-up turns
-		// can replay reasoning_content back to the upstream.
-		reasoningCapture := helps.NewOpenAICompatReasoningStreamCapture()
-
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			totalSSELines++
-			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-
-			// Parse Qoder SSE format: data:{...} where body contains inner OpenAI chunk
-			openAIChunk, errLine := e.extractOpenAIChunkFromSSE(line, req.Model)
-			if errLine != nil {
-				streamErr = errLine
-				break
-			}
-			if openAIChunk == nil {
-				continue
-			}
-			totalOpenAIChunks++
-
-			if detail, ok := helps.ParseOpenAIStreamUsage(openAIChunk); ok {
-				reporter.Publish(ctx, detail)
-			}
-
-			chunkJSON := gjson.ParseBytes(openAIChunk)
-			if delta := chunkJSON.Get("choices.0.delta"); delta.Exists() {
-				totalContentChars += len(delta.Get("content").String())
-				totalReasoningChars += len(delta.Get("reasoning_content").String())
-				if delta.Get("tool_calls").Exists() {
-					totalToolCallChunks++
-				}
-			}
-			if fr := chunkJSON.Get("choices.0.finish_reason").String(); fr != "" && fr != "null" {
-				lastFinishReason = fr
-			}
-
-			// Clean thinking artifacts, transferring them to reasoning_content.
-			openAIChunk, reasoningContent := thinkingCleaner.clean(openAIChunk)
-			openAIChunk = qoderMergeReasoningContent(openAIChunk, reasoningContent)
-			reasoningCapture.Observe(openAIChunk)
-
-			// Wrap as SSE line for translator
-			sseLine := append([]byte("data: "), openAIChunk...)
-			chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(sseLine), &param)
-			for i := range chunks {
-				if len(chunks[i]) > 0 {
-					totalTranslatedPayloads++
-				}
-				out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}
-			}
-		}
-		errScan := scanner.Err()
-		if streamErr == nil {
-			streamErr = errScan
-		}
-		log.Debugf("qoder executor: stream bootstrap diagnostics stage=stream_loop_exit requested_model=%s upstream_model=%s status=%d elapsed_ms=%d sse_lines=%d openai_chunks=%d translated_payloads=%d content_chars=%d reasoning_chars=%d tool_call_chunks=%d finish_reason=%s cleaner_state=%s ctx_err=%s scanner_err=%s stream_err=%s", strings.TrimSpace(requestedModel), strings.TrimSpace(req.Model), httpResp.StatusCode, time.Since(streamAttemptStartedAt).Milliseconds(), totalSSELines, totalOpenAIChunks, totalTranslatedPayloads, totalContentChars, totalReasoningChars, totalToolCallChunks, qoderEmptyDiagnosticValue(lastFinishReason), thinkingCleaner.stateString(), qoderDiagnosticErrString(ctx.Err()), qoderDiagnosticErrString(errScan), qoderDiagnosticErrString(streamErr))
-		if streamErr == nil {
-			for _, flushChunk := range thinkingCleaner.flushChunks() {
-				reasoningCapture.Observe(flushChunk)
-				flushLine := append([]byte("data: "), flushChunk...)
-				chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(flushLine), &param)
-				for i := range chunks {
-					if len(chunks[i]) > 0 {
-						totalTranslatedPayloads++
-					}
-					out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}
-				}
-			}
-			for _, flushChunk := range thinkingCleaner.flushReasoning() {
-				reasoningCapture.Observe(flushChunk)
-				flushLine := append([]byte("data: "), flushChunk...)
-				chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(flushLine), &param)
-				for i := range chunks {
-					if len(chunks[i]) > 0 {
-						totalTranslatedPayloads++
-					}
-					out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}
-				}
-			}
-			cacheOpenAICompatReasoningTurns(ctx, reasoningCapture.Finish())
-			// Synthesize a terminal finish_reason chunk if the upstream ended
-			// cleanly without emitting one. Some Qoder models occasionally
-			// close the stream (200 OK) without finish_reason, causing clients
-			// to see an incomplete answer with no error signal.
-			if lastFinishReason == "" && totalOpenAIChunks > 0 {
-				log.Debugf("qoder executor: synthesizing terminal finish_reason chunk | requested_model=%s upstream_model=%s openai_chunks=%d content_chars=%d reasoning_chars=%d", strings.TrimSpace(requestedModel), strings.TrimSpace(req.Model), totalOpenAIChunks, totalContentChars, totalReasoningChars)
-				syntheticChunk := []byte(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
-				syntheticLine := append([]byte("data: "), syntheticChunk...)
-				chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(syntheticLine), &param)
-				for i := range chunks {
-					if len(chunks[i]) > 0 {
-						totalTranslatedPayloads++
-					}
-					out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}
-				}
-			}
-			doneChunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, []byte("[DONE]"), &param)
-			for i := range doneChunks {
-				out <- cliproxyexecutor.StreamChunk{Payload: doneChunks[i]}
-			}
-		} else {
-			helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-			reporter.PublishFailure(ctx)
-			out <- cliproxyexecutor.StreamChunk{Err: streamErr}
-		}
-		// Guarantee a usage record exists even if the stream never emitted usage data.
-		reporter.EnsurePublished(ctx)
-	}()
-	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+	handedOff = true
+	return e.streamQoderResponse(ctx, auth, httpResp, req, opts, body, from, to, baseModel, requestedModel, scope, reporter, scanner, bufferedLines, releasePace), nil
 }
 
-// Refresh is a no-op for Qoder since tokens don't expire in the standard OAuth sense.
+// Refresh renews Qoder credentials. Device-family refresh tokens (drt-) use
+// the deviceToken endpoint, job-token refresh tokens (jrt-) use the jobToken
+// refresh endpoint and fall back to PAT re-exchange, and PAT credentials are
+// re-exchanged through center jobToken on demand.
 func (e *QoderExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
 	log.Debugf("qoder executor: refresh called")
 	if auth == nil {
@@ -614,6 +462,12 @@ func (e *QoderExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 	creds := qoderCreds(auth)
 	if qoderIsPATAuth(creds, auth) {
 		// PAT sessions are re-established via center jobToken exchange on demand.
+		// A still-valid job token is refreshed first when one exists.
+		if strings.HasPrefix(strings.TrimSpace(creds.refreshToken), "jrt-") {
+			if refreshed, ok := qoderRefreshJobToken(ctx, auth, e.cfg, creds); ok {
+				return refreshed, nil
+			}
+		}
 		qoderClearSession(auth)
 		if _, err := e.ensureSession(ctx, auth); err != nil {
 			return nil, err
@@ -625,12 +479,17 @@ func (e *QoderExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 	}
 	refreshToken := strings.TrimSpace(creds.refreshToken)
 	if refreshToken == "" {
-		// No device refresh token; keep using the current device token.
+		// No refresh token; keep using the current device token.
 		return auth, nil
 	}
 	authSvc := qoder.NewQoderAuth(nil)
 	tokenResp, err := authSvc.RefreshDeviceToken(ctx, refreshToken)
 	if err != nil {
+		if strings.HasPrefix(refreshToken, "jrt-") {
+			if refreshed, ok := qoderRefreshJobToken(ctx, auth, e.cfg, creds); ok {
+				return refreshed, nil
+			}
+		}
 		return nil, fmt.Errorf("qoder executor: refresh device token: %w", err)
 	}
 	deviceToken := tokenResp.AccessToken()
@@ -663,6 +522,56 @@ func (e *QoderExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 	delete(auth.Metadata, "machine_type")
 	sharedQoderSessionCache.clear(auth.ID)
 	return auth, nil
+}
+
+// qoderRefreshJobToken refreshes a job-family token against the OpenAPI
+// jobToken/refresh endpoint. It returns (auth, true) on success.
+func qoderRefreshJobToken(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config, creds qoderCredentials) (*cliproxyauth.Auth, bool) {
+	body, errMarshal := json.Marshal(map[string]string{"refresh_token": strings.TrimSpace(creds.refreshToken)})
+	if errMarshal != nil {
+		return nil, false
+	}
+	httpClient := helps.NewProxyAwareHTTPClient(ctx, cfg, auth, 15*time.Second)
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, qoder.OpenAPIBase+qoder.JobTokenRefreshPath, bytes.NewReader(body))
+	if errReq != nil {
+		return nil, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "qoder/"+qoder.GetCosyVersion())
+	resp, errDo := httpClient.Do(req)
+	if errDo != nil {
+		return nil, false
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("qoder executor: close job token refresh body error: %v", errClose)
+		}
+	}()
+	raw, errRead := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if errRead != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, false
+	}
+	root := gjson.ParseBytes(raw)
+	token := strings.TrimSpace(firstNonEmptyResult(root, "token", "securityOauthToken", "security_oauth_token", "access_token"))
+	if token == "" {
+		return nil, false
+	}
+	if auth.Metadata == nil {
+		auth.Metadata = make(map[string]any)
+	}
+	if !qoderIsPATAuth(creds, auth) {
+		auth.Metadata["access_token"] = token
+	}
+	auth.Metadata["security_oauth_token"] = token
+	if next := strings.TrimSpace(firstNonEmptyResult(root, "refresh_token", "refreshToken")); next != "" {
+		auth.Metadata["refresh_token"] = next
+	}
+	auth.Metadata["last_refresh"] = time.Now().UTC().Format(time.RFC3339)
+	delete(auth.Metadata, "machine_token")
+	delete(auth.Metadata, "machine_type")
+	sharedQoderSessionCache.clear(auth.ID)
+	return auth, true
 }
 
 func (e *QoderExecutor) ProbeAuth(ctx context.Context, auth *cliproxyauth.Auth) error {
@@ -718,248 +627,6 @@ func (e *QoderExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth
 	return cliproxyexecutor.Response{Payload: translatedUsage}, nil
 }
 
-// buildQoderRequestBody wraps OpenAI-format messages into the Qoder request envelope.
-func (e *QoderExecutor) buildQoderRequestBody(openaiBody []byte, modelKey string, contract qoderModelContract) map[string]any {
-	var messages []any
-	msgsRaw := gjson.GetBytes(openaiBody, "messages")
-	if msgsRaw.Exists() && msgsRaw.IsArray() {
-		_ = json.Unmarshal([]byte(msgsRaw.Raw), &messages)
-	}
-	tools := []any{}
-	toolsRaw := gjson.GetBytes(openaiBody, "tools")
-	if toolsRaw.Exists() && toolsRaw.IsArray() {
-		_ = json.Unmarshal([]byte(toolsRaw.Raw), &tools)
-	}
-	toolsEnabled := len(tools) > 0
-
-	lastUser := ""
-	var rebuiltMessages []any
-	if messages != nil {
-		// Vision conversations carry the image as an "[image] data:..." text
-		// reference inside chat_context.text.text (no separate image field is
-		// sent upstream), so an empty latest user turn may fall back to the
-		// most recent non-empty user turn only when the conversation carries
-		// image content. Text-only conversations stop at the latest user turn
-		// even when it is empty, so an old prompt is never resurrected as the
-		// current question and re-answered.
-		allowLastUserFallback := qoderMessagesHaveImage(messages)
-		for i := len(messages) - 1; i >= 0; i-- {
-			if m, ok := messages[i].(map[string]any); ok {
-				if role, _ := m["role"].(string); role == "user" {
-					lastUser = qoderNormalizeMessageText(m)
-					if strings.TrimSpace(lastUser) != "" || !allowLastUserFallback {
-						break
-					}
-				}
-			}
-		}
-		for i, msg := range messages {
-			m, ok := msg.(map[string]any)
-			if !ok {
-				continue
-			}
-			role, _ := m["role"].(string)
-			if role == "" {
-				role = "user"
-			}
-			text := qoderNormalizeMessageText(m)
-			switch role {
-			case "user":
-				if strings.TrimSpace(text) == "" {
-					continue
-				}
-				rebuiltMessages = append(rebuiltMessages, qoderBuildUserMessage(text))
-			case "tool":
-				if strings.TrimSpace(text) == "" {
-					// A tool result with no content carries no information; skip it
-					// rather than emitting a placeholder like "Tool result (name)"
-					// that injects an empty-content turn into the conversation.
-					continue
-				}
-				if !toolsEnabled {
-					text = qoderRenderToolResult(m, text)
-					rebuiltMessages = append(rebuiltMessages, qoderBuildUserMessage(text))
-					continue
-				}
-				toolMsg := qoderBuildStructuredMessage(role, text)
-				if name, ok := m["name"].(string); ok && name != "" {
-					toolMsg["name"] = name
-				}
-				if toolCallID, ok := m["tool_call_id"].(string); ok && toolCallID != "" {
-					toolMsg["tool_call_id"] = toolCallID
-				}
-				rebuiltMessages = append(rebuiltMessages, toolMsg)
-			default:
-				toolCalls, _ := m["tool_calls"].([]any)
-				toolCalls = qoderNormalizeToolCalls(toolCalls)
-				parsedToolCalls := qoderParseToolCallsText(text)
-				if len(toolCalls) == 0 && len(parsedToolCalls) > 0 {
-					toolCalls = parsedToolCalls
-				}
-				if role == "assistant" && len(toolCalls) > 0 {
-					if !toolsEnabled {
-						text = qoderJoinSections(text, qoderRenderToolCalls(toolCalls))
-						toolCalls = nil
-					} else if !qoderHasResolvedToolResponse(messages, i) {
-						text = qoderSummarizeUnresolvedToolCalls(toolCalls)
-						toolCalls = nil
-					} else if len(parsedToolCalls) > 0 {
-						text = ""
-					}
-				}
-				if strings.TrimSpace(text) == "" && len(toolCalls) == 0 {
-					continue
-				}
-				structured := qoderBuildStructuredMessage(role, text)
-				if role == "assistant" {
-					// Thinking-mode upstreams reject follow-up turns whose
-					// assistant messages lost their reasoning_content.
-					if reasoning := qoderMessageReasoningContent(m); reasoning != "" {
-						structured["reasoning_content"] = reasoning
-					}
-				}
-				if role == "assistant" && len(toolCalls) > 0 {
-					structured["tool_calls"] = toolCalls
-				}
-				rebuiltMessages = append(rebuiltMessages, structured)
-			}
-		}
-		if len(rebuiltMessages) == 0 && strings.TrimSpace(lastUser) != "" {
-			rebuiltMessages = append(rebuiltMessages, qoderBuildUserMessage(lastUser))
-		}
-	}
-
-	// Qoder's upstream gateway hard-rejects outbound text carrying a
-	// third-party agent identity sentence ("You are ZCode, ..."). Neutralize
-	// before the latest user text is copied into chat_context and the business
-	// name, otherwise the same sentence leaks through those copies.
-	if e.qoderIdentityGuardEnabled() {
-		hits := helps.NeutralizeQoderIdentityMessages(rebuiltMessages)
-		// The latest user turn is part of rebuiltMessages (the empty-history
-		// fallback appends it before this guard), so the pass above already
-		// counted its sentences. The standalone lastUser copy still must be
-		// rewritten for chat_context and the business name, but its hits are
-		// only added when no rebuilt message could have covered them.
-		if rewritten, n := helps.NeutralizeQoderIdentityText(lastUser); n > 0 {
-			lastUser = rewritten
-			if len(rebuiltMessages) == 0 {
-				hits += n
-			}
-		}
-		if hits > 0 {
-			log.Debugf("qoder executor: neutralized %d agent identity sentence(s) in outbound request (upstream 10605 brand gate)", hits)
-		}
-	}
-
-	modelSource := contract.Source
-	if modelSource == "" {
-		modelSource = "system"
-	}
-	isReasoning := contract.IsReasoning
-	// Forward the thinking effort resolved by ApplyThinking to the upstream
-	// envelope. Qoder accepts a top-level reasoning_effort plus the
-	// enable_thinking parameter; effort "none" also disables reasoning in the
-	// model config. Without an effort the fields are omitted so the upstream
-	// falls back to its own defaults.
-	reasoningEffort := qoderValidateReasoningEffort(gjson.GetBytes(openaiBody, "reasoning_effort").String())
-	thinkingEnabled := reasoningEffort != "" && reasoningEffort != string(thinking.LevelNone)
-	if reasoningEffort == string(thinking.LevelNone) {
-		isReasoning = false
-	}
-	aliyunUserType := contract.AliyunUserType
-	if aliyunUserType == "" {
-		aliyunUserType = "personal_standard"
-	}
-
-	businessName := lastUser
-	if len([]rune(businessName)) > 30 {
-		businessName = string([]rune(businessName)[:30])
-	}
-
-	requestID := uuid.NewString()
-	requestSetID := uuid.NewString()
-	chatRecordID := uuid.NewString()
-	sessionID := uuid.NewString()
-	businessID := uuid.NewString()
-	if conversationKey := qoderConversationKeyFromPayload(openaiBody); conversationKey != "" {
-		chatRecordID = qoderStableConversationID("chat_record", conversationKey)
-		sessionID = qoderStableConversationID("session", conversationKey)
-		businessID = qoderStableConversationID("business", conversationKey)
-	}
-
-	body := map[string]any{
-		"request_id":     requestID,
-		"request_set_id": requestSetID,
-		"chat_record_id": chatRecordID,
-		"stream":         true,
-		"chat_task":      "FREE_INPUT",
-		"chat_context": map[string]any{
-			"chatPrompt": "",
-			"extra": map[string]any{
-				"context":         []any{},
-				"modelConfig":     map[string]any{"key": modelKey, "source": modelSource, "is_reasoning": isReasoning},
-				"originalContent": map[string]any{"type": "text", "text": lastUser},
-			},
-			"features":  []any{},
-			"imageUrls": nil,
-			"text":      map[string]any{"type": "text", "text": lastUser},
-		},
-		"image_urls":       nil,
-		"is_reply":         true, // must be true to match Java
-		"is_retry":         false,
-		"session_id":       sessionID,
-		"code_language":    "",
-		"source":           1,
-		"version":          "3",
-		"chat_prompt":      "",
-		"parameters":       map[string]any{"max_tokens": 32768},
-		"aliyun_user_type": aliyunUserType,
-		"agent_id":         "agent_common",
-		"task_id":          "common",
-		"messages":         rebuiltMessages,
-		"tools":            tools,
-		"model_config": map[string]any{
-			"key":              modelKey,
-			"display_name":     modelKey,
-			"model":            "",
-			"format":           "openai",
-			"is_vl":            false,
-			"is_reasoning":     isReasoning,
-			"api_key":          "",
-			"url":              "",
-			"source":           modelSource,
-			"max_input_tokens": 180000,
-		},
-		"business": map[string]any{
-			"id":       businessID,
-			"type":     "agent_chat_generation",
-			"name":     businessName,
-			"begin_at": time.Now().UnixMilli(),
-		},
-	}
-	if reasoningEffort != "" {
-		body["reasoning_effort"] = reasoningEffort
-		body["parameters"] = map[string]any{
-			"max_tokens":      32768,
-			"enable_thinking": thinkingEnabled,
-		}
-	}
-	return body
-}
-
-// qoderValidateReasoningEffort returns the effort value when it is one of the
-// discrete levels Qoder understands, otherwise an empty string so no
-// reasoning effort fields are sent upstream.
-func qoderValidateReasoningEffort(effort string) string {
-	normalized := strings.ToLower(strings.TrimSpace(effort))
-	switch normalized {
-	case "low", "medium", "high", "xhigh", "max", string(thinking.LevelNone):
-		return normalized
-	default:
-		return ""
-	}
-}
-
 func logQoderRequestDiagnostics(modelKey string, body map[string]any, bodyJSON []byte) {
 	messages, _ := body["messages"].([]any)
 	tools, _ := body["tools"].([]any)
@@ -978,7 +645,7 @@ func logQoderRequestDiagnostics(modelKey string, body map[string]any, bodyJSON [
 			role = "unknown"
 		}
 		roleCounts[role]++
-		text := qoderNormalizeMessageText(message)
+		text := helps.QoderNormalizeMessageText(message)
 		textChars := len([]rune(text))
 		totalTextChars += textChars
 		if role == "user" {
@@ -1052,11 +719,15 @@ func formatQoderRoleCounts(roleCounts map[string]int) string {
 }
 
 func qoderConversationKeyFromPayload(openaiBody []byte) string {
-	if sessionID := strings.TrimSpace(gjson.GetBytes(openaiBody, "session_id").String()); sessionID != "" {
-		return sessionID
-	}
-	if sessionID := strings.TrimSpace(gjson.GetBytes(openaiBody, "metadata.session_id").String()); sessionID != "" {
-		return sessionID
+	for _, path := range []string{
+		"session_id",
+		"conversation_id",
+		"metadata.session_id",
+		"metadata.conversation_id",
+	} {
+		if value := strings.TrimSpace(gjson.GetBytes(openaiBody, path).String()); value != "" {
+			return value
+		}
 	}
 	userID := strings.TrimSpace(gjson.GetBytes(openaiBody, "metadata.user_id").String())
 	if strings.HasPrefix(userID, "{") {
@@ -1111,7 +782,7 @@ func qoderBuildUserMessage(text string) map[string]any {
 			"type": "text",
 			"text": text,
 		}},
-		"response_meta":               qoderBlankResponseMeta(),
+		"response_meta":               helps.QoderBlankResponseMeta(),
 		"reasoning_content_signature": "",
 	}
 }
@@ -1120,87 +791,11 @@ func qoderBuildStructuredMessage(role string, text string) map[string]any {
 	return map[string]any{
 		"role":                        role,
 		"content":                     text,
-		"response_meta":               qoderBlankResponseMeta(),
+		"response_meta":               helps.QoderBlankResponseMeta(),
 		"reasoning_content_signature": "",
 	}
 }
 
-func qoderBlankResponseMeta() map[string]any {
-	return map[string]any{
-		"id": "",
-		"usage": map[string]any{
-			"prompt_tokens":     0,
-			"completion_tokens": 0,
-			"total_tokens":      0,
-			"completion_tokens_details": map[string]any{
-				"reasoning_tokens": 0,
-			},
-			"prompt_tokens_details": map[string]any{
-				"cached_tokens": 0,
-			},
-		},
-	}
-}
-
-func qoderNormalizeMessageText(message map[string]any) string {
-	text := qoderNormalizeContent(message["content"])
-	if strings.TrimSpace(text) != "" {
-		return text
-	}
-	return qoderNormalizeContent(message["contents"])
-}
-
-func qoderNormalizeContent(content any) string {
-	switch v := content.(type) {
-	case string:
-		return v
-	case []any:
-		return qoderNormalizeContentParts(v)
-	case []map[string]any:
-		return qoderNormalizeContentParts(v)
-	case map[string]any:
-		return qoderNormalizeContentPart(v)
-	default:
-		return ""
-	}
-}
-
-func qoderNormalizeContentParts[T any](items []T) string {
-	parts := make([]string, 0, len(items))
-	for _, item := range items {
-		part := strings.TrimSpace(qoderNormalizeContentPart(item))
-		if part != "" {
-			parts = append(parts, part)
-		}
-	}
-	return strings.Join(parts, "\n\n")
-}
-
-func qoderNormalizeContentPart(item any) string {
-	switch v := item.(type) {
-	case string:
-		return v
-	case map[string]any:
-		if text, ok := v["text"].(string); ok {
-			return text
-		}
-		if typeName, _ := v["type"].(string); typeName == "image_url" || typeName == "input_image" {
-			if imageURL, ok := v["image_url"].(map[string]any); ok {
-				if rawURL, ok := imageURL["url"].(string); ok && strings.TrimSpace(rawURL) != "" {
-					return "[image] " + rawURL
-				}
-			}
-		}
-		if nested, ok := v["content"]; ok {
-			return qoderNormalizeContent(nested)
-		}
-	}
-	return ""
-}
-
-// qoderMessagesHaveImage reports whether any message carries image content,
-// either as a structured image_url/input_image part or as a rendered
-// "[image] ..." text marker produced for flattened tool results.
 func qoderMessagesHaveImage(messages []any) bool {
 	for _, msg := range messages {
 		m, ok := msg.(map[string]any)
@@ -1352,7 +947,7 @@ func qoderHasResolvedToolResponse(messages []any, assistantIndex int) bool {
 		return false
 	}
 	_, hasStructured := message["tool_calls"].([]any)
-	hasToolCalls := hasStructured || len(qoderParseToolCallsText(qoderNormalizeMessageText(message))) > 0
+	hasToolCalls := hasStructured || len(qoderParseToolCallsText(helps.QoderNormalizeMessageText(message))) > 0
 	if !hasToolCalls {
 		return false
 	}
@@ -1487,7 +1082,15 @@ func buildQoderCosyHTTPRequest(ctx context.Context, auth *cliproxyauth.Auth, met
 	httpReq.Header.Set("Cosy-Machineid", creds.machineID)
 	httpReq.Header.Set("Cosy-Machinetoken", creds.machineToken)
 	httpReq.Header.Set("Cosy-Machinetype", creds.machineType)
-	httpReq.Header.Set("Cosy-Machineos", "x86_64_linux")
+	httpReq.Header.Set("Cosy-Machineos", qoder.QoderMachineOS())
+	if hostname := qoder.DeriveQoderHostname(creds.uid); hostname != "" {
+		// The official infer-sse client sends the per-account hostname; it must
+		// be stable per account so credentials are not correlated across devices.
+		httpReq.Header.Set("Cosy-Machinehostname", hostname)
+	}
+	httpReq.Header.Set("Cosy-Business-Product", "cli")
+	httpReq.Header.Set("Cosy-Business-Type", "agent")
+	httpReq.Header.Set("Cosy-Scene", "assistant")
 	httpReq.Header.Set("Cosy-Clienttype", "5")
 	httpReq.Header.Set("Cosy-Clientip", "169.254.198.161")
 	httpReq.Header.Set("Login-Version", "v2")
@@ -1501,10 +1104,9 @@ func buildQoderCosyHTTPRequest(ctx context.Context, auth *cliproxyauth.Auth, met
 	httpReq.Header.Set("Cosy-Organization-Id", "")
 	httpReq.Header.Set("Cosy-Organization-Tags", "")
 	httpReq.Header.Set("Authorization", fmt.Sprintf("Bearer COSY.%s.%s", payloadB64, sigMD5))
-	// Real qodercli identifies model inference via Cosy-* headers and sends no User-Agent.
-	// Setting it to empty suppresses Go's default "Go-http-client/2.0".
-	httpReq.Header.Set("User-Agent", "")
-	httpReq.Header.Set("X-Request-Id", uuid.NewString())
+	// The official qodercli fetch stack sends the undici default User-Agent.
+	httpReq.Header.Set("User-Agent", "undici")
+	httpReq.Header.Set("X-Request-Id", qoder.NewQoderRequestID())
 	return httpReq, nil
 }
 
@@ -1570,7 +1172,7 @@ func (e *QoderExecutor) extractOpenAIChunkFromSSE(line []byte, model string) ([]
 		if code == 0 || code == http.StatusOK {
 			code = http.StatusTooManyRequests
 		}
-		return nil, statusErr{code: code, msg: msg}
+		return nil, newQoderSSEStatusErr(code, innerRaw)
 	case strings.HasPrefix(innerRaw, "[NOTIFICATIONS]"):
 		return nil, nil
 	}
@@ -1592,7 +1194,7 @@ func (e *QoderExecutor) extractOpenAIChunkFromSSE(line []byte, model string) ([]
 			if code == 0 || code == http.StatusOK {
 				code = http.StatusBadRequest
 			}
-			return nil, statusErr{code: code, msg: msg}
+			return nil, newQoderSSEStatusErr(code, innerRaw)
 		}
 		return nil, nil
 	}
@@ -1610,6 +1212,7 @@ func (e *QoderExecutor) extractOpenAIChunkFromSSE(line []byte, model string) ([]
 func (e *QoderExecutor) parseQoderSSEToCompletion(data []byte, model string) ([]byte, error) {
 	var fullContent strings.Builder
 	var fullReasoning strings.Builder
+	var nativeCalls helps.QoderToolDeltas
 	var contentBuffer translatorcommon.ContentBlockTextBuffer
 	var finishReason string
 	var usageRaw string
@@ -1637,6 +1240,7 @@ func (e *QoderExecutor) parseQoderSSEToCompletion(data []byte, model string) ([]
 		choice := choices[0]
 		delta := choice.Get("delta")
 		if delta.Exists() {
+			nativeCalls.Add(delta.Get("tool_calls"))
 			content := contentBuffer.Text(delta.Get("content"))
 			fullContent.WriteString(content)
 			if reasoning := delta.Get("reasoning_content"); reasoning.Exists() && reasoning.Type == gjson.String {
@@ -1656,6 +1260,12 @@ func (e *QoderExecutor) parseQoderSSEToCompletion(data []byte, model string) ([]
 	message := map[string]any{
 		"role":    "assistant",
 		"content": fullContent.String(),
+	}
+	if calls := nativeCalls.Calls(); len(calls) > 0 {
+		message["tool_calls"] = calls
+		if finishReason == "stop" {
+			finishReason = "tool_calls"
+		}
 	}
 	if reasoning := strings.TrimSpace(fullReasoning.String()); reasoning != "" {
 		message["reasoning_content"] = reasoning
@@ -1737,6 +1347,13 @@ func qoderSSEErrorMessage(inner gjson.Result) string {
 	}
 }
 
+func qoderErrorDetail(err error) string {
+	var se statusErr
+	if errors.As(err, &se) && se.upstreamDetail != "" {
+		return se.upstreamDetail
+	}
+	return err.Error()
+}
 func newQoderSSEStatusErr(statusCode int, raw string) statusErr {
 	msg := strings.TrimSpace(raw)
 	if gjson.Valid(raw) {
@@ -1750,7 +1367,7 @@ func newQoderSSEStatusErr(statusCode int, raw string) statusErr {
 	if statusCode <= 0 {
 		statusCode = http.StatusBadGateway
 	}
-	return statusErr{code: statusCode, msg: msg}
+	return statusErr{code: statusCode, msg: msg, upstreamDetail: raw}
 }
 
 // hasOpenAIStyleUsageTokenFields reports whether a usage object has countable token fields.
@@ -1821,14 +1438,18 @@ func qoderEnsureSessionWithUpdater(ctx context.Context, auth *cliproxyauth.Auth,
 	if creds.personalAccessToken == "" && creds.accessToken == "" {
 		return creds, fmt.Errorf("qoder executor: missing access token")
 	}
+	// Device identity is derived deterministically from the account UID so the
+	// same account always presents the same virtual device (the official client
+	// derives machineId from hardware UUID; a random per-session value would
+	// look like a device change on every restart).
 	if creds.machineID == "" {
-		creds.machineID = uuid.NewString()
+		creds.machineID = qoderDeriveMachineID(creds)
 	}
 	if creds.machineToken == "" {
-		creds.machineToken = base64.RawURLEncoding.EncodeToString([]byte(uuid.NewString() + uuid.NewString()))
+		creds.machineToken = qoder.DeriveQoderMachineToken(qoderIdentitySeed(creds))
 	}
 	if creds.machineType == "" {
-		creds.machineType = strings.ReplaceAll(uuid.NewString(), "-", "")[:18]
+		creds.machineType = qoder.DeriveQoderMachineType(qoderIdentitySeed(creds))
 	}
 
 	// Browser device tokens from qodercli OpenAPI are already security_oauth_token
@@ -1928,6 +1549,39 @@ func qoderEnsureSessionWithUpdater(ctx context.Context, auth *cliproxyauth.Auth,
 	return creds, nil
 }
 
+func qoderIdentitySeed(creds qoderCredentials) string {
+	if strings.TrimSpace(creds.uid) != "" {
+		return strings.TrimSpace(creds.uid)
+	}
+	if strings.TrimSpace(creds.email) != "" {
+		return strings.TrimSpace(creds.email)
+	}
+	if strings.TrimSpace(creds.accessToken) != "" {
+		return strings.TrimSpace(creds.accessToken)
+	}
+	return strings.TrimSpace(creds.personalAccessToken)
+}
+
+func qoderDeriveMachineID(creds qoderCredentials) string {
+	seed := qoderIdentitySeed(creds)
+	if strings.TrimSpace(upstreamMachineSeed(creds)) != "" {
+		return qoderDerivePARSMachineID(upstreamMachineSeed(creds))
+	}
+	if seed != "" {
+		return qoder.DeriveQoderDeviceID(seed, "machine")
+	}
+	return uuid.NewString()
+}
+
+func upstreamMachineSeed(creds qoderCredentials) string {
+	return strings.TrimSpace(creds.personalAccessToken)
+}
+
+func qoderDerivePARSMachineID(personalAccessToken string) string {
+	// PAT credentials keep their isolated identity derived from the token.
+	return qoder.DeriveQoderDeviceID(personalAccessToken, "pat-machine")
+}
+
 // qoderIsPATAuth reports whether credentials should use the PAT jobToken path.
 func qoderIsPATAuth(creds qoderCredentials, auth *cliproxyauth.Auth) bool {
 	if strings.TrimSpace(creds.personalAccessToken) != "" {
@@ -1976,7 +1630,7 @@ func qoderNormalizePATMachineIdentity(creds qoderCredentials) (qoderCredentials,
 		return creds, false
 	}
 	legacyMachineID := qoder.GenerateMachineID("cliproxy", "00:00:00:00:00:00", "server", "x86_64")
-	if creds.machineID != "" && creds.machineID != legacyMachineID {
+	if creds.machineID != "" && creds.machineID != legacyMachineID && creds.machineID != qoder.GenerateLegacyMachineID("cliproxy", "00:00:00:00:00:00", "server", "x86_64") {
 		return creds, false
 	}
 	machineID := qoder.GeneratePATMachineID(creds.personalAccessToken)
@@ -2036,6 +1690,9 @@ func qoderClearSession(auth *cliproxyauth.Auth) {
 }
 
 func qoderIsLoginExpiredResponse(statusCode int, body []byte) bool {
+	if helps.IsQoderLoginExpiredResponse(statusCode, body) {
+		return true
+	}
 	if statusCode != http.StatusForbidden {
 		return false
 	}
@@ -2270,8 +1927,7 @@ func readHTTPRequestBody(req *http.Request) ([]byte, error) {
 //
 // A marker only counts as a real thinking delimiter at a boundary: the start of
 // the stream or right after whitespace. Markers quoted inside visible content
-// (inline code, quotes) are answer text — e.g. a model discussing "带
-// `<think>` 标签的模型" — and must pass through untouched; stripping them
+// (inline code, quotes) are answer text and must pass through untouched; stripping them
 // used to leave a stray backtick and divert the rest of the answer into
 // reasoning_content. Known limitation: inside a real thinking block the first
 // "</think>" closes it even when that occurrence is itself a quoted mention
@@ -2671,4 +2327,1022 @@ func qoderPartialMarkerSuffix(text, marker string) string {
 		}
 	}
 	return ""
+}
+
+// buildQoderRequestBody wraps OpenAI-format messages into the Qoder request envelope.
+func (e *QoderExecutor) buildQoderRequestBody(openaiBody []byte, modelKey string, contract qoderModelContract, scopes ...string) map[string]any {
+	var messages []any
+	msgsRaw := gjson.GetBytes(openaiBody, "messages")
+	if msgsRaw.Exists() && msgsRaw.IsArray() {
+		_ = json.Unmarshal([]byte(msgsRaw.Raw), &messages)
+	}
+	tools := []any{}
+	toolsRaw := gjson.GetBytes(openaiBody, "tools")
+	if toolsRaw.Exists() && toolsRaw.IsArray() {
+		_ = json.Unmarshal([]byte(toolsRaw.Raw), &tools)
+	}
+	toolsEnabled := len(tools) > 0
+
+	messages = helps.QoderSanitizeMessages(messages)
+
+	cfgMode := "auto"
+	toolKeep := 2000
+	toolKeepTail := 1
+	if e != nil && e.cfg != nil {
+		cfgMode = e.cfg.Qoder.StructuredToolHistoryMode()
+		toolKeep = e.cfg.Qoder.ToolResultKeepCharsValue()
+		toolKeepTail = e.cfg.Qoder.ToolResultKeepTailValue()
+	}
+	requestedModel := gjson.GetBytes(openaiBody, "model").String()
+	structuredHistory := helps.QoderStructuredToolHistoryEnabled(requestedModel, modelKey, messages, cfgMode)
+	keepReasoning := helps.QoderIsDeepSeekModel(requestedModel, modelKey)
+	if keepReasoning {
+		messages = helps.QoderBackfillReasoningContent(messages)
+	}
+	protectedToolResults := helps.QoderToolResultProtectedIndices(messages, toolKeepTail)
+
+	lastUser := ""
+	var rebuiltMessages []any
+	if messages != nil {
+		// Vision conversations carry image parts on the message itself, so an
+		// empty latest user turn may fall back to the most recent non-empty user
+		// turn only when the conversation carries images. Text-only
+		// conversations stop at the latest user turn even when empty, so an old
+		// prompt is never resurrected as the current question.
+		allowLastUserFallback := qoderMessagesHaveImage(messages)
+		for i := len(messages) - 1; i >= 0; i-- {
+			if m, ok := messages[i].(map[string]any); ok {
+				if role, _ := m["role"].(string); role == "user" {
+					lastUser = helps.QoderNormalizeMessageText(m)
+					if strings.TrimSpace(lastUser) != "" || !allowLastUserFallback {
+						break
+					}
+				}
+			}
+		}
+		for i, msg := range messages {
+			m, ok := msg.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _ := m["role"].(string)
+			if role == "" {
+				role = "user"
+			}
+			if role == "developer" {
+				role = "system"
+			}
+			text := helps.QoderNormalizeMessageText(m)
+			switch role {
+			case "system":
+				if strings.TrimSpace(text) == "" {
+					continue
+				}
+				rebuiltMessages = append(rebuiltMessages, qoderBuildStructuredMessage("system", text))
+			case "user":
+				if helps.QoderMessageHasImageParts(m) {
+					rebuiltMessages = append(rebuiltMessages, helps.QoderBuildUserMessageWithParts(helps.QoderMessageContentParts(m, text)))
+					continue
+				}
+				if strings.TrimSpace(text) == "" {
+					continue
+				}
+				rebuiltMessages = append(rebuiltMessages, qoderBuildUserMessage(text))
+			case "tool":
+				if strings.TrimSpace(text) == "" {
+					// A tool result with no content carries no information; skip
+					// it rather than emitting an empty turn.
+					continue
+				}
+				if toolKeep > 0 {
+					if _, isProtected := protectedToolResults[i]; !isProtected {
+						text = helps.QoderShrinkToolResult(text, toolKeep)
+					}
+				}
+				if !toolsEnabled || !structuredHistory {
+					text = qoderRenderToolResult(m, text)
+					rebuiltMessages = append(rebuiltMessages, qoderBuildUserMessage(text))
+					continue
+				}
+				toolMsg := qoderBuildStructuredMessage(role, text)
+				if name, ok := m["name"].(string); ok && name != "" {
+					toolMsg["name"] = name
+				}
+				if toolCallID, ok := m["tool_call_id"].(string); ok && toolCallID != "" {
+					toolMsg["tool_call_id"] = toolCallID
+				}
+				rebuiltMessages = append(rebuiltMessages, toolMsg)
+			default:
+				toolCalls, _ := m["tool_calls"].([]any)
+				toolCalls = qoderNormalizeToolCalls(toolCalls)
+				parsedToolCalls := qoderParseToolCallsText(text)
+				if len(toolCalls) == 0 && len(parsedToolCalls) > 0 {
+					toolCalls = parsedToolCalls
+				}
+				if role == "assistant" && len(toolCalls) > 0 {
+					if !toolsEnabled || !structuredHistory {
+						text = qoderJoinSections(text, qoderRenderToolCalls(toolCalls))
+						toolCalls = nil
+					} else if !qoderHasResolvedToolResponse(messages, i) {
+						text = qoderSummarizeUnresolvedToolCalls(toolCalls)
+						toolCalls = nil
+					} else if len(parsedToolCalls) > 0 {
+						text = ""
+					}
+				}
+				if strings.TrimSpace(text) == "" && len(toolCalls) == 0 {
+					continue
+				}
+				structured := qoderBuildStructuredMessage(role, text)
+				if role == "assistant" {
+					if reasoning := qoderMessageReasoningContent(m); reasoning != "" {
+						structured["reasoning_content"] = reasoning
+					} else if keepReasoning {
+						structured["reasoning_content"] = ""
+					}
+				}
+				if role == "assistant" && len(toolCalls) > 0 {
+					structured["tool_calls"] = toolCalls
+				}
+				rebuiltMessages = append(rebuiltMessages, structured)
+			}
+		}
+		if len(rebuiltMessages) == 0 && strings.TrimSpace(lastUser) != "" {
+			rebuiltMessages = append(rebuiltMessages, qoderBuildUserMessage(lastUser))
+		}
+	}
+
+	if toolsEnabled && helps.QoderIsKimiModel(requestedModel, modelKey) {
+		choice := strings.ToLower(strings.TrimSpace(gjson.GetBytes(openaiBody, "tool_choice").String()))
+		if choice != "none" {
+			rebuiltMessages = helps.QoderApplyKimiToolProtocol(rebuiltMessages)
+		}
+	}
+
+	// Qoder's upstream gateway hard-rejects outbound text carrying a
+	// third-party agent identity sentence ("You are ZCode, ..."). Neutralize
+	// before the latest user text is copied into chat_context and the business
+	// name, otherwise the same sentence leaks through those copies.
+	if e.qoderIdentityGuardEnabled() {
+		hits := helps.NeutralizeQoderIdentityMessages(rebuiltMessages)
+		if rewritten, n := helps.NeutralizeQoderIdentityText(lastUser); n > 0 {
+			lastUser = rewritten
+			if len(rebuiltMessages) == 0 {
+				hits += n
+			}
+		}
+		if hits > 0 {
+			log.Debugf("qoder executor: neutralized %d agent identity sentence(s) in outbound request (upstream 10605 brand gate)", hits)
+		}
+	}
+
+	modelSource := contract.Source
+	if modelSource == "" {
+		modelSource = "system"
+	}
+	isReasoning := contract.IsReasoning
+	rawEffort := gjson.GetBytes(openaiBody, "reasoning_effort").String()
+	reasoningEffort := qoderNormalizeReasoningEffort(rawEffort, contract)
+	thinkingEnabled := reasoningEffort != "" && reasoningEffort != string(thinking.LevelNone)
+	if reasoningEffort == string(thinking.LevelNone) {
+		isReasoning = false
+	}
+	aliyunUserType := contract.AliyunUserType
+	if aliyunUserType == "" {
+		aliyunUserType = "personal_standard"
+	}
+
+	businessName := lastUser
+	if len([]rune(businessName)) > 30 {
+		businessName = string([]rune(businessName)[:30])
+	}
+
+	authScope := ""
+	if len(scopes) > 0 {
+		authScope = scopes[0]
+	}
+	explicitKey := qoderConversationKeyFromPayload(openaiBody)
+	if authScope != "" && explicitKey != "" {
+		explicitKey = authScope + "\x00" + explicitKey
+	}
+	windowKey := explicitKey
+	if windowKey == "" {
+		windowKey = helps.QoderConversationWindowKey(messages, helps.QoderSystemText(messages), requestedModel, authScope)
+	}
+	turnKey := explicitKey
+	if suffix := helps.QoderConversationTurnKey(messages, helps.QoderSystemText(messages), requestedModel, authScope); suffix != "" {
+		if turnKey != "" {
+			turnKey = turnKey + "|" + suffix
+		} else {
+			turnKey = suffix
+		}
+	}
+
+	requestID := uuid.NewString()
+	requestSetID := uuid.NewString()
+	chatRecordID := uuid.NewString()
+	sessionID := uuid.NewString()
+	businessID := uuid.NewString()
+	if turnKey != "" {
+		chatRecordID = qoderStableConversationID("chat_record", turnKey)
+		businessID = qoderStableConversationID("business", turnKey)
+	}
+	if windowKey != "" {
+		sessionID = qoderStableConversationID("session", windowKey)
+	}
+
+	displayName := contract.DisplayName
+	if displayName == "" {
+		displayName = modelKey
+	}
+	maxInputTokens := contract.MaxInputTokens
+	if maxInputTokens <= 0 {
+		maxInputTokens = 180000
+	}
+	maxTokens := 32768
+	if requestMax := helps.QoderRequestMaxTokens(gjson.GetBytes(openaiBody, "max_tokens").Int(), gjson.GetBytes(openaiBody, "max_completion_tokens").Int()); requestMax > 0 {
+		maxTokens = requestMax
+	}
+	if limit := helps.QoderKnownMaxTokensLimit(modelKey); limit > 0 && maxTokens > limit {
+		maxTokens = limit
+	}
+	parameters := map[string]any{"max_tokens": maxTokens}
+	if reasoningEffort != "" {
+		parameters["enable_thinking"] = thinkingEnabled
+	}
+	modelConfig := map[string]any{
+		"key":              modelKey,
+		"display_name":     displayName,
+		"model":            "",
+		"format":           "openai",
+		"is_vl":            contract.IsVL,
+		"is_reasoning":     isReasoning,
+		"api_key":          "",
+		"url":              "",
+		"source":           modelSource,
+		"max_input_tokens": maxInputTokens,
+	}
+	body := map[string]any{
+		"request_id":     requestID,
+		"request_set_id": requestSetID,
+		"chat_record_id": chatRecordID,
+		"stream":         true,
+		"chat_task":      "FREE_INPUT",
+		"chat_context": map[string]any{
+			"chatPrompt": "",
+			"extra": map[string]any{
+				"context":         []any{},
+				"modelConfig":     map[string]any{"key": modelKey, "source": modelSource, "is_reasoning": isReasoning},
+				"originalContent": map[string]any{"type": "text", "text": lastUser},
+			},
+			"features":  []any{},
+			"imageUrls": nil,
+			"text":      map[string]any{"type": "text", "text": lastUser},
+		},
+		"image_urls":       nil,
+		"is_reply":         true, // must be true to match Java
+		"is_retry":         false,
+		"session_id":       sessionID,
+		"code_language":    "",
+		"source":           1,
+		"version":          "3",
+		"chat_prompt":      "",
+		"parameters":       parameters,
+		"aliyun_user_type": aliyunUserType,
+		"agent_id":         "agent_common",
+		"task_id":          "common",
+		"messages":         rebuiltMessages,
+		"tools":            tools,
+		"model_config":     modelConfig,
+		"business": map[string]any{
+			"id":        businessID,
+			"type":      "agent",
+			"stage":     "start",
+			"product":   "cli",
+			"name":      businessName,
+			"begin_at":  time.Now().UnixMilli(),
+			"model_key": modelKey,
+			"version":   qoder.GetCosyVersion(),
+		},
+	}
+	if reasoningEffort != "" {
+		body["reasoning_effort"] = reasoningEffort
+	}
+	return body
+}
+
+func qoderNormalizeReasoningEffort(effort string, contract qoderModelContract) string {
+	return helps.QoderNormalizeReasoningEffort(effort, contract.Efforts, contract.DefaultEffort)
+}
+
+const (
+	qoderQueueStatusCode      = http.StatusServiceUnavailable
+	qoderEmptyStreamMessage   = "上游没有返回任何内容（空流），本轮未完成。请稍后重试；若持续出现，请核对账号额度、模型与网关运行日志中的上游错误。"
+	qoderQueueExhaustedDetail = "upstream queue is full (10605 / RESOURCE_LIMIT); retry later"
+)
+
+// qoderStatusErr builds a statusErr with a Retry-After hint.
+func qoderStatusErr(code int, msg string, retryAfter time.Duration, requestScoped, transientTransport bool) statusErr {
+	out := statusErr{code: code, msg: msg, requestScoped: requestScoped, transientTransport: transientTransport}
+	if retryAfter > 0 {
+		copyHint := retryAfter
+		out.retryAfter = &copyHint
+	}
+	return out
+}
+
+// qoderClassifyError maps a raw Qoder upstream status/body into the executor
+// error shape used by the auth conductor:
+//   - queue 10605 -> 503 + Retry-After, no credential cooldown
+//   - model rejection / request-shape / content policy -> request-scoped
+//   - quota 112/110 -> 429 + long Retry-After
+//   - session dead -> 401 (triggers credential refresh)
+//   - version gate 430 -> 430 request-scoped
+//   - first-token/image timeout -> 504 transient
+//   - transient 5xx -> retryable, no cooldown
+func qoderClassifyError(status int, detail string) error {
+	trimmed := strings.TrimSpace(detail)
+	if queue, ok := helps.ParseQoderQueueSignal(trimmed); ok {
+		retryAfter := queue.RetryAfterSeconds
+		if retryAfter <= 0 {
+			retryAfter = 30
+		}
+		return qoderStatusErr(qoderQueueStatusCode, qoderQueueMessage(trimmed, queue), time.Duration(retryAfter)*time.Second, false, true)
+	}
+	if helps.IsQoderLoginExpiredResponse(status, []byte(trimmed)) {
+		return qoderStatusErr(http.StatusUnauthorized, "TOKEN_EXPIRE: qoder session expired; re-login required", 0, false, false)
+	}
+	if helps.IsQoderVersionTooLow(status, trimmed) {
+		return qoderStatusErr(430, "qoder client/gateway version too low; upgrade required", 0, true, false)
+	}
+	if helps.IsQoderModelRejection(status, trimmed) {
+		return qoderStatusErr(status, "upstream model rejected (Cannot find model); verify the model id and realm", 0, true, false)
+	}
+	if helps.IsQoderImageConversionTimeout(trimmed) {
+		return qoderStatusErr(http.StatusGatewayTimeout, "upstream image conversion timeout", 0, false, true)
+	}
+	if helps.IsQoderFirstTokenTimeout(trimmed) {
+		return qoderStatusErr(http.StatusGatewayTimeout, "upstream first-token timeout", 0, false, true)
+	}
+	if kind, cooldown := helps.QoderQuotaCooldown(status, trimmed); kind != "" {
+		msg := "upstream quota/plan rejected (112)"
+		if kind == "daily" {
+			msg = "upstream daily request count limit reached (110)"
+		}
+		return qoderStatusErr(http.StatusTooManyRequests, msg, cooldown, false, false)
+	}
+	if helps.IsQoderContentPolicyRejected(trimmed) {
+		return qoderStatusErr(status, "upstream content safety check rejected the request: "+truncateQoderDetail(trimmed, 300), 0, true, false)
+	}
+	if helps.IsQoderRequestFault(status, trimmed) {
+		return qoderStatusErr(status, truncateQoderDetail(trimmed, 400), 0, true, false)
+	}
+	if status >= 500 || status == http.StatusTeapot {
+		return qoderStatusErr(status, truncateQoderDetail(trimmed, 400), 0, false, true)
+	}
+	if status >= 400 {
+		return qoderStatusErr(status, truncateQoderDetail(trimmed, 400), 0, false, false)
+	}
+	return statusErr{code: status, msg: truncateQoderDetail(trimmed, 400)}
+}
+
+func qoderQueueMessage(detail string, queue helps.QoderQueueSignal) string {
+	var b strings.Builder
+	b.WriteString("upstream model queue is full (10605 / RESOURCE_LIMIT)")
+	if queue.QueueType != "" && queue.QueueType != "unknown" {
+		b.WriteString(" queueType=")
+		b.WriteString(queue.QueueType)
+	}
+	if queue.RetryAfterSeconds > 0 {
+		b.WriteString(fmt.Sprintf(" retryAfterSeconds=%d", queue.RetryAfterSeconds))
+	}
+	b.WriteString("; retry later")
+	if queue.ServiceAvailable != nil && !*queue.ServiceAvailable {
+		b.WriteString(" (serviceAvailable=false)")
+	}
+	_ = detail
+	return b.String()
+}
+
+func truncateQoderDetail(detail string, limit int) string {
+	if limit <= 0 || len(detail) <= limit {
+		return detail
+	}
+	return detail[:limit] + "..."
+}
+
+// qoderRetryableStatus reports statuses worth retrying on the same credential.
+func qoderRetryableStatus(status int) bool {
+	if qoderIsRetryableHTTPStatus(status) {
+		return true
+	}
+	switch status {
+	case 408, 418, 502, 503, 504:
+		return true
+	}
+	return false
+}
+
+// qoderOutboundBodyLimitBytes resolves the outbound size cap.
+func qoderOutboundBodyLimitBytes(cfg *config.Config) int {
+	limitMB := config.QoderConfig{}.MaxRequestBodyMBValue()
+	if cfg != nil {
+		limitMB = cfg.Qoder.MaxRequestBodyMBValue()
+	}
+	if limitMB <= 0 {
+		limitMB = 29
+	}
+	return int(limitMB * 1024 * 1024)
+}
+
+// qoderCheckOutboundBodySize rejects an oversized encoded outbound body before
+// it leaves the gateway (upstream SLB hard limit ~30MB).
+func qoderCheckOutboundBodySize(cfg *config.Config, encodedLen int) error {
+	limit := qoderOutboundBodyLimitBytes(cfg)
+	if limit > 0 && encodedLen > limit {
+		return qoderStatusErr(http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("payload too large: encoded body %d bytes exceeds %d byte limit", encodedLen, limit),
+			0, true, false)
+	}
+	return nil
+}
+
+func QoderHealthSnapshot() map[string]any   { return helps.QoderHealthSnapshot() }
+func QoderRecoverySnapshot() map[string]int { return helps.QoderRecoverySnapshot() }
+
+func qoderAuthIDForPacing(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	return auth.ID
+}
+
+func qoderHealthScope(auth *cliproxyauth.Auth, modelKey string) string {
+	uid := ""
+	if auth != nil && auth.Metadata != nil {
+		if value, ok := auth.Metadata["uid"].(string); ok {
+			uid = value
+		}
+	}
+	return uid + "\x00" + strings.TrimSpace(modelKey)
+}
+
+func statusCodeOfErr(err error) int {
+	if err == nil {
+		return http.StatusBadGateway
+	}
+	type statusCoder interface{ StatusCode() int }
+	var sc statusCoder
+	if errors.As(err, &sc) && sc != nil {
+		if code := sc.StatusCode(); code > 0 {
+			return code
+		}
+	}
+	return http.StatusBadGateway
+}
+
+func qoderNonRetryableBody(status int, detail string) bool {
+	if helps.IsQoderModelRejection(status, detail) || helps.IsQoderRequestFault(status, detail) {
+		return true
+	}
+	if helps.IsQoderImageConversionTimeout(detail) || helps.IsQoderFirstTokenTimeout(detail) {
+		return true
+	}
+	return false
+}
+
+// qoderDecideRetry classifies an upstream request error and reports whether the
+// executor should retry, wait, or return immediately.
+func qoderDecideRetry(
+	ctx context.Context,
+	err error,
+	requestedModel, modelKey string,
+	cfg *config.Config,
+	qoderBodyJSON []byte,
+	scope string,
+	queueRounds *int,
+	transientAttempts *int,
+	queueStart time.Time,
+	queueCfg helps.QoderQueueConfig,
+	retryCfg qoderRetryConfig,
+) (error, bool, time.Duration) {
+	_ = ctx
+	_ = cfg
+	var envelope statusErr
+	if errors.As(err, &envelope) && envelope.upstreamDetail != "" {
+		err = helps.UpstreamStatusError{Code: envelope.code, Msg: envelope.upstreamDetail}
+	}
+	if ue, ok := err.(helps.UpstreamStatusError); ok {
+		logQoderUpstreamErrorDiagnostics(requestedModel, modelKey, qoderBodyJSON, ue.Code, "application/json", []byte(ue.Msg))
+		detail := ue.Msg
+		if queueSignal, isQueue := helps.ParseQoderQueueSignal(detail); isQueue {
+			helps.QoderNoteQueueObservation(scope, queueSignal, false)
+			helps.QoderNoteRisk("queue")
+			retryAfter := time.Duration(queueSignal.RetryAfterSeconds) * time.Second
+			if retryAfter <= 0 {
+				retryAfter = 30 * time.Second
+			}
+			if d, okWait := queueCfg.WaitDuration(*queueRounds, time.Since(queueStart), retryAfter); okWait {
+				*queueRounds++
+				log.Warnf("qoder executor: upstream queued on %s - waiting %v (round %d/%d)", modelKey, d, *queueRounds, queueCfg.MaxRounds)
+				return nil, true, d
+			}
+			return qoderClassifyError(ue.Code, detail), false, 0
+		}
+		helps.QoderLearnMaxTokensLimit(modelKey, detail)
+		if qoderRetryableStatus(ue.Code) && *transientAttempts < retryCfg.MaxRetries-1 && !qoderNonRetryableBody(ue.Code, detail) {
+			*transientAttempts++
+			delay := qoderCalculateRetryDelay(*transientAttempts-1, retryCfg)
+			qoderLogRetryAttempt(*transientAttempts-1, retryCfg.MaxRetries, detail, delay)
+			return nil, true, delay
+		}
+		return qoderClassifyError(ue.Code, detail), false, 0
+	}
+	var se statusErr
+	if errors.As(err, &se) {
+		if queueSignal, isQueue := helps.ParseQoderQueueSignal(se.Error()); isQueue {
+			helps.QoderNoteQueueObservation(scope, queueSignal, false)
+			helps.QoderNoteRisk("queue")
+			retryAfter := time.Duration(queueSignal.RetryAfterSeconds) * time.Second
+			if retryAfter <= 0 {
+				retryAfter = 30 * time.Second
+			}
+			if d, okWait := queueCfg.WaitDuration(*queueRounds, time.Since(queueStart), retryAfter); okWait {
+				*queueRounds++
+				log.Warnf("qoder executor: upstream queued on %s - waiting %v (round %d/%d)", modelKey, d, *queueRounds, queueCfg.MaxRounds)
+				return nil, true, d
+			}
+			return qoderClassifyError(se.StatusCode(), se.Error()), false, 0
+		}
+		if se.msg == qoderEmptyStreamMessage {
+			return se, false, 0
+		}
+		helps.QoderLearnMaxTokensLimit(modelKey, se.Error())
+		return qoderClassifyError(se.StatusCode(), se.Error()), false, 0
+	}
+	if qoderIsRetryableError(err) && *transientAttempts < retryCfg.MaxRetries-1 {
+		*transientAttempts++
+		delay := qoderCalculateRetryDelay(*transientAttempts-1, retryCfg)
+		qoderLogRetryAttempt(*transientAttempts-1, retryCfg.MaxRetries, err.Error(), delay)
+		return nil, true, delay
+	}
+	return err, false, 0
+}
+
+// qoderChatRequestOnce executes a non-streaming request, trying the candidate
+// gateway hosts in order on transport errors. Upstream HTTP status errors are
+// returned unchanged so the caller can classify and retry them.
+func (e *QoderExecutor) qoderChatRequestOnce(ctx context.Context, auth *cliproxyauth.Auth, qoderBodyJSON []byte, modelKey string, contract qoderModelContract, requestedModel string, stream bool) ([]byte, http.Header, error) {
+	hosts := qoder.ChatBaseCandidates()
+	var lastErr error
+	for hostIdx, host := range hosts {
+		url := host + qoder.ChatPath + "?" + qoder.ChatQueryExtra
+		httpReq, errReq := e.buildCosyRequest(ctx, auth, url, qoderBodyJSON, true, modelKey, contract)
+		if errReq != nil {
+			return nil, nil, errReq
+		}
+		util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes)
+		helps.RecordUpstreamRequest(ctx, e.cfg, auth, e.Identifier(), http.MethodPost, url, httpReq.Header.Clone(), qoderBodyJSON)
+		reqBodyBytes, errBody := readHTTPRequestBody(httpReq)
+		if errBody != nil {
+			return nil, nil, errBody
+		}
+		_, data, headers, errDo := helps.DoJSON(ctx, e.cfg, helps.UpstreamRequest{
+			Provider:       e.Identifier(),
+			Auth:           auth,
+			Method:         http.MethodPost,
+			URL:            url,
+			Headers:        httpReq.Header,
+			Body:           reqBodyBytes,
+			SkipRequestLog: true,
+		})
+		if errDo == nil {
+			return data, headers, nil
+		}
+		lastErr = errDo
+		if hostIdx+1 < len(hosts) && qoderShouldFailoverHost(errDo) {
+			log.Warnf("qoder executor: transient transport error on %s (%v), switching gateway host to %s", host, errDo, hosts[hostIdx+1])
+			continue
+		}
+		break
+	}
+	return nil, nil, lastErr
+}
+
+// qoderChatStreamOnce executes a streaming request with candidate host failover
+// on transport errors.
+func (e *QoderExecutor) qoderChatStreamOnce(ctx context.Context, auth *cliproxyauth.Auth, qoderBodyJSON []byte, modelKey string, contract qoderModelContract, requestedModel string) (*http.Response, error) {
+	_ = requestedModel
+	hosts := qoder.ChatBaseCandidates()
+	var lastErr error
+	for hostIdx, host := range hosts {
+		url := host + qoder.ChatPath + "?" + qoder.ChatQueryExtra
+		httpReq, errReq := e.buildCosyRequest(ctx, auth, url, qoderBodyJSON, true, modelKey, contract)
+		if errReq != nil {
+			return nil, errReq
+		}
+		util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes)
+		helps.RecordUpstreamRequest(ctx, e.cfg, auth, e.Identifier(), http.MethodPost, url, httpReq.Header.Clone(), qoderBodyJSON)
+		reqBodyBytes, errBody := readHTTPRequestBody(httpReq)
+		if errBody != nil {
+			return nil, errBody
+		}
+		resp, errDo := helps.DoStream(ctx, e.cfg, helps.UpstreamRequest{
+			Provider:       e.Identifier(),
+			Auth:           auth,
+			Method:         http.MethodPost,
+			URL:            url,
+			Headers:        httpReq.Header,
+			Body:           reqBodyBytes,
+			SkipRequestLog: true,
+		})
+		if errDo == nil {
+			return resp, nil
+		}
+		lastErr = errDo
+		if hostIdx+1 < len(hosts) && qoderShouldFailoverHost(errDo) {
+			log.Warnf("qoder executor: transient transport error on %s (%v), switching gateway host to %s", host, errDo, hosts[hostIdx+1])
+			continue
+		}
+		break
+	}
+	return nil, lastErr
+}
+
+// qoderShouldFailoverHost reports whether err is a connection/transport failure
+// (not an upstream HTTP status) worth trying on the next gateway host.
+func qoderShouldFailoverHost(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var ue helps.UpstreamStatusError
+	if errors.As(err, &ue) {
+		return false
+	}
+	return qoderIsRetryableError(err)
+}
+
+func qoderCompletionEmpty(payload []byte) bool {
+	if len(payload) == 0 {
+		return true
+	}
+	root := gjson.ParseBytes(payload)
+	msg := root.Get("choices.0.message")
+	if !msg.Exists() {
+		return true
+	}
+	if strings.TrimSpace(msg.Get("content").String()) != "" || strings.TrimSpace(msg.Get("reasoning_content").String()) != "" {
+		return false
+	}
+	if calls := msg.Get("tool_calls"); calls.Exists() && calls.IsArray() && len(calls.Array()) > 0 {
+		return false
+	}
+	return true
+}
+
+// qoderRecoverCompletionToolCalls restores leaked tool protocol echoes in a
+// non-streaming completion into structured tool_calls.
+func qoderRecoverCompletionToolCalls(payload []byte, allowed map[string]struct{}) ([]byte, error) {
+	root := gjson.ParseBytes(payload)
+	msg := root.Get("choices.0.message")
+	content := msg.Get("content").String()
+	if strings.TrimSpace(content) == "" {
+		return payload, nil
+	}
+	if calls := msg.Get("tool_calls"); calls.Exists() && calls.IsArray() && len(calls.Array()) > 0 {
+		return payload, nil
+	}
+	recovered, clean, ok := helps.QoderRecoveredToolCalls(content, allowed)
+	if !ok {
+		trimmed := strings.TrimSpace(helps.QoderOutsideFences(content))
+		if helps.QoderLeakResiduePresent(trimmed) || helps.QoderDSMLResiduePresent(trimmed) || helps.QoderLeakGarbageOnly(content) {
+			return nil, qoderStatusErr(http.StatusBadGateway, helps.QoderBadArgsErrorDetail, 0, true, false)
+		}
+		return payload, nil
+	}
+	helps.QoderNoteRecovery("leak")
+	result := payload
+	if cleaned := strings.TrimSpace(clean); cleaned != content {
+		if updated, errSet := sjson.SetBytes(result, "choices.0.message.content", cleaned); errSet == nil {
+			result = updated
+		}
+	}
+	if updated, errSet := sjson.SetRawBytes(result, "choices.0.message.tool_calls", mustMarshalQoderJSON(recovered)); errSet == nil {
+		result = updated
+	}
+	if updated, errSet := sjson.SetBytes(result, "choices.0.finish_reason", "tool_calls"); errSet == nil {
+		result = updated
+	}
+	return result, nil
+}
+
+func mustMarshalQoderJSON(value any) []byte {
+	data, errMarshal := json.Marshal(value)
+	if errMarshal != nil {
+		return []byte("[]")
+	}
+	return data
+}
+
+// qoderReadStreamBootstrap scans the upstream body until the first usable
+// OpenAI chunk or an error envelope. Buffered lines are returned so the caller
+// can replay them without re-reading the network stream.
+func (e *QoderExecutor) qoderReadStreamBootstrap(req cliproxyexecutor.Request, httpResp *http.Response) (*bufio.Scanner, [][]byte, error) {
+	scanner := bufio.NewScanner(httpResp.Body)
+	scanner.Buffer(nil, 1_048_576)
+	// Discard non-data lines; only the first decoded event needs replay.
+	const maxFrames = 4096
+	const maxBytes = 4 << 20
+	frames, size := 0, 0
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		frames++
+		size += len(line)
+		if frames > maxFrames || size > maxBytes {
+			return nil, nil, qoderStatusErr(http.StatusBadGateway, "qoder: bootstrap limit exceeded", 0, false, true)
+		}
+		chunk, errLine := e.extractOpenAIChunkFromSSE(line, req.Model)
+		if errLine != nil {
+			return nil, nil, errLine
+		}
+		if chunk != nil {
+			return scanner, [][]byte{bytes.Clone(line)}, nil
+		}
+	}
+	if errScan := scanner.Err(); errScan != nil {
+		return nil, nil, errScan
+	}
+	return nil, nil, qoderStatusErr(http.StatusBadGateway, qoderEmptyStreamMessage, 0, false, true)
+}
+
+// streamQoderResponse consumes the upstream SSE response and routes it through
+// the thinking cleaner, leak recovery, and protocol translator.
+func (e *QoderExecutor) streamQoderResponse(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	httpResp *http.Response,
+	req cliproxyexecutor.Request,
+	opts cliproxyexecutor.Options,
+	body []byte,
+	from, to sdktranslator.Format,
+	baseModel, requestedModel, scope string,
+	reporter *helps.UsageReporter,
+	scanner *bufio.Scanner,
+	bufferedLines [][]byte,
+	releasePace func(),
+) *cliproxyexecutor.StreamResult {
+	out := make(chan cliproxyexecutor.StreamChunk, 16)
+	go func() {
+		defer close(out)
+		defer releasePace()
+		defer qoderCloseHTTPResponse(e.Identifier(), httpResp)
+		if scanner == nil {
+			scanner = bufio.NewScanner(httpResp.Body)
+			scanner.Buffer(nil, 1_048_576)
+		}
+
+		var param any
+		totalSSELines := 0
+		totalOpenAIChunks := 0
+		totalTranslatedPayloads := 0
+		totalContentChars := 0
+		totalReasoningChars := 0
+		totalToolCallChunks := 0
+		lastFinishReason := ""
+		var streamErr error
+		var terminal, usageTail []byte
+		send := func(chunk cliproxyexecutor.StreamChunk) bool {
+			select {
+			case <-ctx.Done():
+				streamErr = ctx.Err()
+				return false
+			case out <- chunk:
+				return true
+			}
+		}
+		streamAttemptStartedAt := time.Now()
+		thinkingCleaner := newQoderThinkingCleaner()
+		reasoningCapture := helps.NewOpenAICompatReasoningStreamCapture()
+		allowedTools := helps.QoderToolNamesFromBody(body)
+		leakGuard := helps.NewQoderStreamLeakGuard(allowedTools)
+
+		emit := func(openAIChunk []byte) {
+			if streamErr != nil {
+				return
+			}
+			if completed, ok := helps.ParseOpenAIStreamUsage(openAIChunk); ok {
+				reporter.Publish(ctx, completed)
+			}
+			chunkJSON := gjson.ParseBytes(openAIChunk)
+			if delta := chunkJSON.Get("choices.0.delta"); delta.Exists() {
+				totalContentChars += len(delta.Get("content").String())
+				totalReasoningChars += len(delta.Get("reasoning_content").String())
+				if len(delta.Get("tool_calls").Array()) > 0 {
+					totalToolCallChunks++
+				}
+			}
+			cleaned, reasoningContent := thinkingCleaner.clean(openAIChunk)
+			cleaned = qoderMergeReasoningContent(cleaned, reasoningContent)
+			reasoningCapture.Observe(cleaned)
+			sseLine := append([]byte("data: "), cleaned...)
+			chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(sseLine), &param)
+			for i := range chunks {
+				if len(chunks[i]) > 0 {
+					totalTranslatedPayloads++
+				}
+				if !send(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
+					return
+				}
+			}
+		}
+
+		consume := func(openAIChunk []byte) {
+			totalOpenAIChunks++
+			root := gjson.ParseBytes(openAIChunk)
+			if reason := root.Get("choices.0.finish_reason").String(); reason != "" && reason != "null" {
+				lastFinishReason = reason
+				terminal, _ = sjson.SetRawBytes(openAIChunk, "choices.0.delta", []byte("{}"))
+				openAIChunk, _ = sjson.SetBytes(openAIChunk, "choices.0.finish_reason", nil)
+				openAIChunk, _ = sjson.DeleteBytes(openAIChunk, "usage")
+				if len(root.Get("choices.0.delta").Map()) == 0 {
+					return
+				}
+			} else if terminal != nil && len(root.Get("choices").Array()) == 0 && root.Get("usage").Exists() {
+				usageTail = openAIChunk
+				return
+			}
+			remaining, buffered := leakGuard.Observe(openAIChunk)
+			if buffered {
+				if len(remaining) > 0 {
+					emit(remaining)
+				}
+				return
+			}
+			emit(openAIChunk)
+		}
+
+		processLine := func(line []byte) bool {
+			totalSSELines++
+			if ctx.Err() != nil {
+				streamErr = ctx.Err()
+				return false
+			}
+			if bytes.Equal(bytes.TrimSpace(line), []byte("data: [DONE]")) || bytes.Equal(bytes.TrimSpace(line), []byte("data:[DONE]")) {
+				return false
+			}
+			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+			openAIChunk, errLine := e.extractOpenAIChunkFromSSE(line, req.Model)
+			if errLine != nil {
+				detail := qoderErrorDetail(errLine)
+				helps.QoderLearnMaxTokensLimit(baseModel, detail)
+				streamErr = qoderClassifyError(statusCodeOfErr(errLine), detail)
+				if signal, ok := helps.ParseQoderQueueSignal(detail); ok {
+					helps.QoderNoteQueueObservation(scope, signal, false)
+				}
+				return false
+			}
+			if openAIChunk == nil {
+				return true
+			}
+			consume(openAIChunk)
+			return streamErr == nil && ctx.Err() == nil
+		}
+
+		for _, line := range bufferedLines {
+			if !processLine(line) {
+				break
+			}
+		}
+		if streamErr == nil && ctx.Err() == nil {
+			for scanner.Scan() {
+				if !processLine(append([]byte(nil), scanner.Bytes()...)) {
+					break
+				}
+			}
+		}
+		if streamErr == nil {
+			streamErr = scanner.Err()
+			if streamErr == nil {
+				streamErr = ctx.Err()
+			}
+		}
+		if streamErr == nil {
+			if errFlush := leakGuard.Flush(func(calls []map[string]any) {
+				totalOpenAIChunks++
+				lastFinishReason = "tool_calls"
+				for i, call := range calls {
+					call["index"] = i
+				}
+				chunk, errMarshal := json.Marshal(map[string]any{
+					"choices": []any{map[string]any{
+						"index":         0,
+						"delta":         map[string]any{"tool_calls": calls},
+						"finish_reason": nil,
+					}},
+				})
+				if errMarshal == nil {
+					emit(chunk)
+				}
+			}, func(text string) {
+				if strings.TrimSpace(text) == "" {
+					return
+				}
+				chunk, errMarshal := json.Marshal(map[string]any{
+					"choices": []any{map[string]any{
+						"index":         0,
+						"delta":         map[string]any{"content": text},
+						"finish_reason": nil,
+					}},
+				})
+				if errMarshal == nil {
+					emit(chunk)
+				}
+			}); errFlush != nil {
+				streamErr = qoderStatusErr(http.StatusBadGateway, errFlush.Error(), 0, true, false)
+			}
+		}
+
+		if streamErr == nil && totalOpenAIChunks == 0 {
+			streamErr = qoderStatusErr(http.StatusBadGateway, qoderEmptyStreamMessage, 0, false, true)
+		}
+		if streamErr == nil && totalContentChars == 0 && totalReasoningChars == 0 && totalToolCallChunks == 0 {
+			streamErr = qoderStatusErr(http.StatusBadGateway, qoderEmptyStreamMessage, 0, false, true)
+		}
+		if streamErr == nil {
+			helps.QoderNoteQueueObservation(scope, helps.QoderQueueSignal{}, true)
+		}
+		log.Debugf("qoder executor: stream bootstrap diagnostics stage=stream_loop_exit requested_model=%s upstream_model=%s status=%d elapsed_ms=%d sse_lines=%d openai_chunks=%d translated_payloads=%d content_chars=%d reasoning_chars=%d tool_call_chunks=%d finish_reason=%s cleaner_state=%s ctx_err=%s scanner_err=%s stream_err=%s",
+			strings.TrimSpace(requestedModel), strings.TrimSpace(req.Model), httpResp.StatusCode,
+			time.Since(streamAttemptStartedAt).Milliseconds(), totalSSELines, totalOpenAIChunks,
+			totalTranslatedPayloads, totalContentChars, totalReasoningChars, totalToolCallChunks,
+			qoderEmptyDiagnosticValue(lastFinishReason), thinkingCleaner.stateString(),
+			qoderDiagnosticErrString(ctx.Err()), qoderDiagnosticErrString(scanner.Err()),
+			qoderDiagnosticErrString(streamErr))
+
+		if streamErr == nil {
+			for _, flushChunk := range thinkingCleaner.flushChunks() {
+				reasoningCapture.Observe(flushChunk)
+				flushLine := append([]byte("data: "), flushChunk...)
+				chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(flushLine), &param)
+				for i := range chunks {
+					if len(chunks[i]) > 0 {
+						totalTranslatedPayloads++
+					}
+					if !send(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
+						return
+					}
+				}
+			}
+			for _, flushChunk := range thinkingCleaner.flushReasoning() {
+				reasoningCapture.Observe(flushChunk)
+				flushLine := append([]byte("data: "), flushChunk...)
+				chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, bytes.Clone(flushLine), &param)
+				for i := range chunks {
+					if len(chunks[i]) > 0 {
+						totalTranslatedPayloads++
+					}
+					if !send(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
+						return
+					}
+				}
+			}
+			if lastFinishReason == "" || lastFinishReason == "stop" {
+				lastFinishReason = "stop"
+				if totalToolCallChunks > 0 {
+					lastFinishReason = "tool_calls"
+				}
+			}
+			if terminal == nil {
+				terminal = []byte(`{"choices":[{"index":0,"delta":{}}]}`)
+			}
+			terminal, _ = sjson.SetBytes(terminal, "choices.0.finish_reason", lastFinishReason)
+			emit(terminal)
+			if usageTail != nil {
+				emit(usageTail)
+			}
+			cacheOpenAICompatReasoningTurns(ctx, reasoningCapture.Finish())
+			doneChunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, body, []byte("[DONE]"), &param)
+			for i := range doneChunks {
+				if !send(cliproxyexecutor.StreamChunk{Payload: doneChunks[i]}) {
+					return
+				}
+			}
+		} else {
+			helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+			reporter.PublishFailure(ctx)
+			send(cliproxyexecutor.StreamChunk{Err: streamErr})
+		}
+		reporter.EnsurePublished(ctx)
+	}()
+	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}
+}
+
+func qoderCloseHTTPResponse(provider string, resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	helps.CloseResponseBody(provider, resp.Body)
 }

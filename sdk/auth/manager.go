@@ -129,6 +129,13 @@ var providerMetadata = map[string]ProviderInfo{
 		AuthURLEndpoint: "/lobsterai-auth-url",
 		Aliases:         []string{"lobster", "youdao"},
 	},
+	"qwenwork": {
+		Key:             "qwenwork",
+		DisplayName:     "QwenWork (千问办公)",
+		FlowType:        "pkce_polling",
+		AuthURLEndpoint: "/qwenwork-auth-url",
+		Aliases:         []string{"qwork"},
+	},
 }
 
 func (m *Manager) ListProviders() []ProviderInfo {

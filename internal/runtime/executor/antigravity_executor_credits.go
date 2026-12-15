@@ -247,7 +247,12 @@ func decideAntigravity429WithHeaders(headers http.Header, body []byte) antigravi
 			reason := strings.TrimSpace(detail.Get("reason").String())
 			decision.reason = reason
 			switch {
-			case strings.EqualFold(reason, "QUOTA_EXHAUSTED"), strings.EqualFold(reason, "INSUFFICIENT_G1_CREDITS_BALANCE"):
+			case strings.EqualFold(reason, "QUOTA_EXHAUSTED"),
+				strings.EqualFold(reason, "INSUFFICIENT_G1_CREDITS_BALANCE"),
+				strings.EqualFold(reason, "PREPAID_BALANCE_EXHAUSTED"),
+				strings.EqualFold(reason, "PREPAID_BALANCE_EXCEEDED"),
+				strings.EqualFold(reason, "INSUFFICIENT_CREDITS"),
+				strings.EqualFold(reason, "CREDITS_EXHAUSTED"):
 				decision.kind = antigravity429DecisionFullQuotaExhausted
 				return decision
 			case strings.EqualFold(reason, "RATE_LIMIT_EXCEEDED"):
@@ -341,8 +346,13 @@ func antigravityHasExplicitCreditsBalanceExhaustedReason(body []byte) bool {
 		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" {
 			continue
 		}
-		reason := strings.TrimSpace(detail.Get("reason").String())
-		if strings.EqualFold(reason, "INSUFFICIENT_G1_CREDITS_BALANCE") {
+		reason := strings.ToUpper(strings.TrimSpace(detail.Get("reason").String()))
+		switch reason {
+		case "INSUFFICIENT_G1_CREDITS_BALANCE",
+			"PREPAID_BALANCE_EXHAUSTED",
+			"PREPAID_BALANCE_EXCEEDED",
+			"INSUFFICIENT_CREDITS",
+			"CREDITS_EXHAUSTED":
 			return true
 		}
 	}

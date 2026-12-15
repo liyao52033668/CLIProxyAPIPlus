@@ -318,6 +318,8 @@ func NormalizeOAuthProvider(provider string) (string, error) {
 		return "devin", nil
 	case "lobsterai", "lobster", "youdao":
 		return "lobsterai", nil
+	case "qwenwork", "qwork":
+		return "qwenwork", nil
 	default:
 		return "", errUnsupportedOAuthFlow
 	}

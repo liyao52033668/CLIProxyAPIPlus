@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v7/internal/signature"
 	antigravityclaude "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/antigravity/claude"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
@@ -546,6 +547,14 @@ func sanitizeAntigravityGeminiRequestSignatures(modelName string, rawJSON []byte
 	}
 	rawJSON = internalsignature.SanitizeGeminiRequestThoughtSignatures(rawJSON, "request.contents")
 	return normalizeAntigravityGeminiFunctionResponseRoles(rawJSON)
+}
+
+// ensureAntigravityClaudeFunctionCallIDs backfills missing functionCall and
+// functionResponse IDs for Antigravity Claude targets before payload
+// finalization.
+func ensureAntigravityClaudeFunctionCallIDs(modelName string, payload []byte) []byte {
+	updated, _ := translatorcommon.EnsureAntigravityClaudeFunctionCallIDs(modelName, payload)
+	return updated
 }
 
 // ensureAntigravityGeminiLeadingUserContent prepends a synthetic empty user turn

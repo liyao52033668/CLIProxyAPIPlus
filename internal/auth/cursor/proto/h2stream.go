@@ -60,8 +60,9 @@ type H2Stream struct {
 	// Send-side flow control
 	sendWindow int32      // available bytes we can send on this stream
 	connWindow int32      // available bytes on the connection level
-	windowCond *sync.Cond // signaled when window is updated
-	windowMu   sync.Mutex // protects sendWindow, connWindow
+	closed     bool       // true after Close() or readLoop exit
+	windowCond *sync.Cond // signaled when window is updated or stream closes
+	windowMu   sync.Mutex // protects sendWindow, connWindow, closed
 }
 
 // ID returns the unique identifier for this stream (for logging).
@@ -211,7 +212,7 @@ func DialH2Conn(host, proxyURL string) (*H2Conn, error) {
 				sf.ForeachSetting(func(s http2.Setting) error {
 					if s.ID == http2.SettingInitialWindowSize {
 						serverInitialWindowSize = int32(s.Val)
-					//	log.Debugf("h2: server initial window size: %d", s.Val)
+						//	log.Debugf("h2: server initial window size: %d", s.Val)
 					}
 					return nil
 				})
@@ -222,7 +223,7 @@ func DialH2Conn(host, proxyURL string) (*H2Conn, error) {
 		case *http2.WindowUpdateFrame:
 			if sf.StreamID == 0 {
 				connWindowSize += int32(sf.Increment)
-			//	log.Debugf("h2: initial conn window update: +%d, total=%d", sf.Increment, connWindowSize)
+				//	log.Debugf("h2: initial conn window update: +%d, total=%d", sf.Increment, connWindowSize)
 			}
 		default:
 			// unexpected but continue
@@ -324,10 +325,14 @@ func (s *H2Stream) Write(data []byte) error {
 			chunk = data[:maxFramePayload]
 		}
 
-		// Wait for flow control window
+		// Wait for flow-control window or stream closure.
 		s.windowMu.Lock()
-		for s.sendWindow <= 0 || s.connWindow <= 0 {
+		for !s.closed && (s.sendWindow <= 0 || s.connWindow <= 0) {
 			s.windowCond.Wait()
+		}
+		if s.closed {
+			s.windowMu.Unlock()
+			return io.ErrClosedPipe
 		}
 		// Limit chunk to available window
 		allowed := min(int(s.connWindow), int(s.sendWindow))
@@ -359,16 +364,26 @@ func (s *H2Stream) Done() <-chan struct{} { return s.doneCh }
 // Returns nil for a clean shutdown (EOF / StreamEnded).
 func (s *H2Stream) Err() error { return s.err }
 
-// Close tears down the connection.
+// Close tears down the connection and unblocks any writers waiting on flow control.
 func (s *H2Stream) Close() {
-	s.conn.Close()
-	// Unblock any writers waiting on flow control
+	s.windowMu.Lock()
+	s.closed = true
 	s.windowCond.Broadcast()
+	s.windowMu.Unlock()
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
 }
 
 func (s *H2Stream) readLoop() {
-	defer close(s.doneCh)
-	defer close(s.dataCh)
+	defer func() {
+		s.windowMu.Lock()
+		s.closed = true
+		s.windowCond.Broadcast()
+		s.windowMu.Unlock()
+		close(s.dataCh)
+		close(s.doneCh)
+	}()
 
 	for {
 		f, err := s.framer.ReadFrame()
@@ -431,8 +446,8 @@ func (s *H2Stream) readLoop() {
 						s.windowMu.Lock()
 						delta := int32(setting.Val) - s.sendWindow
 						s.sendWindow += delta
-						s.windowMu.Unlock()
 						s.windowCond.Broadcast()
+						s.windowMu.Unlock()
 					}
 					return nil
 				})
@@ -449,8 +464,8 @@ func (s *H2Stream) readLoop() {
 			} else if frame.StreamID == s.streamID {
 				s.sendWindow += int32(frame.Increment)
 			}
-			s.windowMu.Unlock()
 			s.windowCond.Broadcast()
+			s.windowMu.Unlock()
 		}
 	}
 }

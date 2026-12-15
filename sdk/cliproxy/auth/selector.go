@@ -325,7 +325,11 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time) ([]
 			cause, _ := latestCooldownCandidateCauseAndSignals(auths, model)
 			return nil, newModelCooldownErrorWithCause(model, providerForError, resetIn, cause)
 		}
-		return nil, &Error{Code: "auth_unavailable", Message: "no auth available"}
+		var counts unavailableReasonCounts
+		for _, candidate := range auths {
+			counts.recordCandidate(candidate, model, now)
+		}
+		return nil, newAuthUnavailableErrorWithSummary(counts.summary())
 	}
 
 	bestPriority := 0

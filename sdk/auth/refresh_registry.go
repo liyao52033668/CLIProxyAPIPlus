@@ -28,6 +28,7 @@ func init() {
 	registerRefreshLead("xai", func() Authenticator { return NewXAIAuthenticator() })
 	registerRefreshLead("devin", func() Authenticator { return NewDevinAuthenticator() })
 	registerRefreshLead("lobsterai", func() Authenticator { return NewLobsterAIAuthenticator() })
+	registerRefreshLead("qwenwork", func() Authenticator { return NewQwenworkAuthenticator() })
 }
 
 func registerRefreshLead(provider string, factory func() Authenticator) {

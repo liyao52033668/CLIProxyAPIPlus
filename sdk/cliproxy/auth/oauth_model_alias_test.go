@@ -262,7 +262,7 @@ func TestApplyOAuthModelAlias_XAI(t *testing.T) {
 func TestOAuthModelAliasChannel_PortedProviders(t *testing.T) {
 	t.Parallel()
 
-	for _, provider := range []string{"lobsterai", "devin", "freebuff", "xai", "commandcode", "alysis"} {
+	for _, provider := range []string{"lobsterai", "devin", "freebuff", "xai", "commandcode", "alysis", "qwenwork"} {
 		if got := OAuthModelAliasChannel(provider, "oauth"); got != provider {
 			t.Errorf("OAuthModelAliasChannel(%q, oauth) = %q, want %q", provider, got, provider)
 		}
@@ -281,6 +281,7 @@ func TestApplyOAuthModelAlias_PortedProviders(t *testing.T) {
 		{provider: "devin", name: "swe-1-7", alias: "devin-swe"},
 		{provider: "freebuff", name: "claude-sonnet-4-5", alias: "fb-sonnet"},
 		{provider: "alysis", name: "deepseek-v4-flash", alias: "ds-flash"},
+		{provider: "qwenwork", name: "glm-5.4", alias: "qw-glm"},
 	}
 
 	for _, tt := range tests {

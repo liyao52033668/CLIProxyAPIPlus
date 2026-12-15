@@ -349,7 +349,12 @@ func (m *Manager) availableAuthsForRouteModel(auths []*Auth, provider, routeMode
 		if unauthorizedCount == len(auths) && len(auths) > 0 {
 			return nil, newTerminalAuthUnavailableError(latestUnauthorizedCandidateError(auths))
 		}
-		return nil, &Error{Code: "auth_unavailable", Message: "no auth available"}
+		var counts unavailableReasonCounts
+		for _, candidate := range auths {
+			checkModel := m.selectionModelForAuth(candidate, routeModel)
+			counts.recordCandidate(candidate, checkModel, now)
+		}
+		return nil, newAuthUnavailableErrorWithSummary(counts.summary())
 	}
 
 	bestPriority := 0

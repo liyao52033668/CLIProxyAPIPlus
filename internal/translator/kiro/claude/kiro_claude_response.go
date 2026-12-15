@@ -99,13 +99,26 @@ func BuildClaudeResponse(content string, toolUses []KiroToolUse, model string, u
 		"model":       model,
 		"content":     contentBlocks,
 		"stop_reason": stopReason,
-		"usage": map[string]any{
-			"input_tokens":  usageInfo.InputTokens,
-			"output_tokens": usageInfo.OutputTokens,
-		},
+		"usage":       buildClaudeUsage(usageInfo),
 	}
 	result, _ := json.Marshal(response)
 	return result
+}
+
+// buildClaudeUsage renders a usage.Detail as a Claude usage object, keeping
+// cache read/creation token counts when present.
+func buildClaudeUsage(usageInfo usage.Detail) map[string]any {
+	payload := map[string]any{
+		"input_tokens":  usageInfo.InputTokens,
+		"output_tokens": usageInfo.OutputTokens,
+	}
+	if usageInfo.CacheReadTokens != 0 {
+		payload["cache_read_input_tokens"] = usageInfo.CacheReadTokens
+	}
+	if usageInfo.CacheCreationTokens != 0 {
+		payload["cache_creation_input_tokens"] = usageInfo.CacheCreationTokens
+	}
+	return payload
 }
 
 // ExtractThinkingFromContent parses content to extract thinking blocks and text.

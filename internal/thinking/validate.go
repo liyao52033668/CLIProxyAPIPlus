@@ -115,6 +115,12 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 	}
 
 	if config.Mode == ModeLevel && config.Level == LevelNone {
+		// Codex sends Persistent as "disabled" on the wire, not as a ranked
+		// level or ModeNone.
+		if !fromSuffix && (fromFormat == "openai-response" || fromFormat == "codex") && toFormat == "codex" && HasLevel(support.Modes, "persistent") {
+			config.Level = LevelNone
+			return &config, nil
+		}
 		config.Mode = ModeNone
 		config.Budget = 0
 		config.Level = ""

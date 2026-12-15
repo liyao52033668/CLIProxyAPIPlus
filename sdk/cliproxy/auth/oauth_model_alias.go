@@ -313,7 +313,7 @@ func modelAliasChannel(auth *Auth) string {
 // and auth kind. Returns empty string if the provider/authKind combination doesn't support
 // OAuth model alias (e.g., API key authentication).
 //
-// Supported channels: gemini-cli, vertex, aistudio, antigravity, claude, codex, iflow, kiro, github-copilot, kimi, codearts, joycode, gitlab, cursor, qoder, codebuddy, codebuddy-ai, kilo, bt, xai, commandcode, lobsterai, devin, freebuff, alysis.
+// Supported channels: gemini-cli, vertex, aistudio, antigravity, claude, codex, iflow, kiro, github-copilot, kimi, codearts, joycode, gitlab, cursor, qoder, codebuddy, codebuddy-ai, kilo, bt, xai, commandcode, lobsterai, devin, freebuff, alysis, qwenwork.
 // Providers backed by OAuth auth files must be listed here, otherwise their
 // configured aliases are silently ignored (TestOAuthModelAliasChannel_PortedProviders).
 func OAuthModelAliasChannel(provider, authKind string) string {
@@ -339,7 +339,7 @@ func OAuthModelAliasChannel(provider, authKind string) string {
 			return ""
 		}
 		return "codex"
-	case "gemini-cli", "aistudio", "antigravity", "iflow", "kiro", "github-copilot", "kimi", "kimi-ai", "kimi.ai", "kimi.com", "codearts", "qoder", "bt", "codebuddy", "codebuddy-ai", "cursor", "kilo", "gitlab", "joycode", "xai", "commandcode", "lobsterai", "devin", "freebuff", "alysis", "meta":
+	case "gemini-cli", "aistudio", "antigravity", "iflow", "kiro", "github-copilot", "kimi", "kimi-ai", "kimi.ai", "kimi.com", "codearts", "qoder", "bt", "codebuddy", "codebuddy-ai", "cursor", "kilo", "gitlab", "joycode", "xai", "commandcode", "lobsterai", "devin", "freebuff", "alysis", "meta", "qwenwork":
 		return provider
 	default:
 		return ""

@@ -107,7 +107,8 @@ func NeutralizeQoderIdentityMessages(messages []any) int {
 				hits += n
 			}
 		}
-		hits += neutralizeQoderIdentityContentParts(message["contents"])
+		hits += neutralizeQoderIdentityContentParts(message["content"])
+		hits += NeutralizeQoderIdentityContentParts(message["contents"])
 		if reason, ok := message["reasoning_content"].(string); ok {
 			rewritten, n := NeutralizeQoderIdentityText(reason)
 			if n > 0 {
@@ -122,6 +123,10 @@ func NeutralizeQoderIdentityMessages(messages []any) int {
 // neutralizeQoderIdentityContentParts rewrites the text parts of a message's
 // contents list. The executor builds contents as []map[string]any, but the
 // generic []any form is accepted too so the guard never silently skips text.
+func NeutralizeQoderIdentityContentParts(raw any) int {
+	return neutralizeQoderIdentityContentParts(raw)
+}
+
 func neutralizeQoderIdentityContentParts(raw any) int {
 	hits := 0
 	switch parts := raw.(type) {

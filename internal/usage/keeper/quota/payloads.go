@@ -243,16 +243,32 @@ func parseQoderUsagePayload(response *apicall.Response) (*QoderUsagePayload, err
 		UpgradeURL:           stringField(object, "upgradeUrl", "upgrade_url"),
 		IsPlanQuotaProrated:  boolField(object, "isPlanQuotaProrated", "is_plan_quota_prorated"),
 	}
-	if userQuota := objectField(object, "userQuota", "user_quota"); userQuota != nil {
-		payload.UserQuota = &QoderUserQuota{
-			Total:      floatField(userQuota, "total"),
-			Used:       floatField(userQuota, "used"),
-			Remaining:  floatField(userQuota, "remaining"),
-			Percentage: floatField(userQuota, "percentage"),
-			Unit:       stringField(userQuota, "unit"),
+	payload.UserQuota = parseQoderQuotaBucket(objectField(object, "userQuota", "user_quota"))
+	payload.PlanQuota = parseQoderQuotaBucket(objectField(object, "planQuota", "plan_quota", "subscriptionQuota"))
+	payload.SharedQuota = parseQoderQuotaBucket(objectField(object, "orgResourcePackage", "org_resource_package", "sharedQuota", "shared_quota"))
+	for _, raw := range arrayField(object, "addOnQuota", "add_on_quota", "addonQuota", "resourcePackages", "resource_packages", "dedicatedResourcePackages") {
+		if bucket := parseQoderQuotaBucket(rawObject(raw)); bucket != nil {
+			payload.AddOnQuotas = append(payload.AddOnQuotas, *bucket)
 		}
 	}
 	return payload, nil
+}
+
+func parseQoderQuotaBucket(bucket map[string]json.RawMessage) *QoderUserQuota {
+	if bucket == nil {
+		return nil
+	}
+	quota := &QoderUserQuota{
+		Total:      floatField(bucket, "total", "size"),
+		Used:       floatField(bucket, "used"),
+		Remaining:  floatField(bucket, "remaining", "remain"),
+		Percentage: floatField(bucket, "percentage", "usedPercent", "totalUsagePercentage"),
+		Unit:       stringField(bucket, "unit"),
+	}
+	if quota.Total == 0 && quota.Remaining == 0 && quota.Used == 0 && quota.Unit == "" {
+		return nil
+	}
+	return quota
 }
 
 func parseCommandCodeUsagePayload(response *apicall.Response) (*CommandCodeUsagePayload, error) {
@@ -270,8 +286,8 @@ func parseCommandCodeUsagePayload(response *apicall.Response) (*CommandCodeUsage
 		TotalTokensIn:         int64(intField(object, "totalTokensIn", "total_tokens_in")),
 		TotalTokensOut:        int64(intField(object, "totalTokensOut", "total_tokens_out")),
 		TotalTokens:           int64(intField(object, "totalTokens", "total_tokens")),
-		CachedTokens:          int64(intField(object, "cachedTokens", "cached_tokens")),       // ← NEW: 缓存 Token
-		ReasoningTokens:       int64(intField(object, "reasoningTokens", "reasoning_tokens")), // ← NEW: 思考 Token
+		CachedTokens:          int64(intField(object, "cachedTokens", "cached_tokens")),       // Cached tokens
+		ReasoningTokens:       int64(intField(object, "reasoningTokens", "reasoning_tokens")), // Reasoning tokens
 		TotalCredits:          floatField(object, "totalCredits", "total_credits"),
 		TotalFreeCredits:      floatField(object, "totalFreeCredits", "total_free_credits"),
 		TotalMonthlyCredits:   floatField(object, "totalMonthlyCredits", "total_monthly_credits"),
@@ -279,6 +295,83 @@ func parseCommandCodeUsagePayload(response *apicall.Response) (*CommandCodeUsage
 		PeriodBasis:           stringField(object, "periodBasis", "period_basis"),
 	}
 	return payload, nil
+}
+
+func parseQwenworkQuotaPayload(response *apicall.Response) (*QwenworkQuotaPayload, error) {
+	object, err := parseResponseObject(response)
+	if err != nil {
+		return nil, err
+	}
+	if nested := objectField(object, "data"); nested != nil {
+		object = nested
+	}
+	payload := &QwenworkQuotaPayload{
+		Plan:          stringField(object, "plan_name", "plan", "planName"),
+		IsPersonal:    boolField(object, "is_personal", "isPersonal"),
+		Remaining:     floatPtrField(object, "quota_remain", "remaining", "quota_remaining", "quotaRemain"),
+		Total:         floatPtrField(object, "quota_total", "total", "quotaTotal"),
+		Monthly:       floatPtrField(object, "monthly", "monthly_credits"),
+		Longterm:      floatPtrField(object, "longterm", "longterm_credits"),
+		Daily:         floatPtrField(object, "daily", "daily_credits"),
+		NextRefreshAt: stringField(object, "next_refresh_date", "nextRefreshDate", "next_refresh_at", "nextRefreshAt"),
+	}
+	if plan := objectField(object, "plan"); plan != nil {
+		if name := stringField(plan, "name"); name != "" {
+			payload.Plan = name
+		}
+		if isPersonal := boolPtrField(plan, "is_personal_version", "is_personal", "isPersonal"); isPersonal != nil {
+			payload.IsPersonal = *isPersonal
+		}
+		if nextRefresh := stringField(plan, "next_refresh_date", "nextRefreshDate"); nextRefresh != "" {
+			payload.NextRefreshAt = nextRefresh
+		}
+	}
+	if quota := objectField(object, "quota"); quota != nil {
+		if remaining := floatPtrField(quota, "remaining"); remaining != nil {
+			payload.Remaining = remaining
+		}
+		if total := floatPtrField(quota, "total"); total != nil {
+			payload.Total = total
+		}
+	}
+	if payload.Total != nil && payload.Remaining != nil && *payload.Total >= 0 {
+		used := max(0.0, *payload.Total-*payload.Remaining)
+		payload.Used = &used
+		if *payload.Total > 0 {
+			percentage := 100 * used / *payload.Total
+			payload.UsedPercent = &percentage
+		}
+	}
+	return payload, nil
+}
+
+func parseQwenworkWalletsPayload(response *apicall.Response) (monthly, longterm, daily *float64, err error) {
+	object, err := parseResponseObject(response)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if nested := objectField(object, "data"); nested != nil {
+		object = nested
+	}
+	if bucket := objectField(object, "monthly_credits", "monthlyCredits"); bucket != nil {
+		monthly = floatPtrField(bucket, "total_balance", "totalBalance", "balance")
+	}
+	if monthly == nil {
+		monthly = floatPtrField(object, "monthly", "monthly_credits")
+	}
+	if bucket := objectField(object, "longterm_credits", "longtermCredits"); bucket != nil {
+		longterm = floatPtrField(bucket, "total_balance", "totalBalance", "balance")
+	}
+	if longterm == nil {
+		longterm = floatPtrField(object, "longterm", "longterm_credits")
+	}
+	if bucket := objectField(object, "daily_credits", "dailyCredits"); bucket != nil {
+		daily = floatPtrField(bucket, "total_balance", "totalBalance", "balance")
+	}
+	if daily == nil {
+		daily = floatPtrField(object, "daily", "daily_credits")
+	}
+	return monthly, longterm, daily, nil
 }
 
 func parseKimiUsagePayload(response *apicall.Response) (*KimiUsagePayload, error) {

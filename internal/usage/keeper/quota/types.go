@@ -229,15 +229,18 @@ type QoderUserQuota struct {
 }
 
 type QoderUsagePayload struct {
-	UserID               string          `json:"userId,omitempty"`
-	UserType             string          `json:"userType,omitempty"`
-	UsageType            string          `json:"usageType,omitempty"`
-	TotalUsagePercentage float64         `json:"totalUsagePercentage,omitempty"`
-	IsQuotaExceeded      bool            `json:"isQuotaExceeded,omitempty"`
-	ExpiresAt            int64           `json:"expiresAt,omitempty"`
-	UpgradeURL           string          `json:"upgradeUrl,omitempty"`
-	UserQuota            *QoderUserQuota `json:"userQuota,omitempty"`
-	IsPlanQuotaProrated  bool            `json:"isPlanQuotaProrated,omitempty"`
+	UserID               string           `json:"userId,omitempty"`
+	UserType             string           `json:"userType,omitempty"`
+	UsageType            string           `json:"usageType,omitempty"`
+	TotalUsagePercentage float64          `json:"totalUsagePercentage,omitempty"`
+	IsQuotaExceeded      bool             `json:"isQuotaExceeded,omitempty"`
+	ExpiresAt            int64            `json:"expiresAt,omitempty"`
+	UpgradeURL           string           `json:"upgradeUrl,omitempty"`
+	UserQuota            *QoderUserQuota  `json:"userQuota,omitempty"`
+	IsPlanQuotaProrated  bool             `json:"isPlanQuotaProrated,omitempty"`
+	PlanQuota            *QoderUserQuota  `json:"planQuota,omitempty"`
+	AddOnQuotas          []QoderUserQuota `json:"addOnQuotas,omitempty"`
+	SharedQuota          *QoderUserQuota  `json:"sharedQuota,omitempty"`
 }
 
 type QoderResult struct {
@@ -254,8 +257,8 @@ type CommandCodeUsagePayload struct {
 	TotalTokensIn         int64   `json:"totalTokensIn,omitempty"`
 	TotalTokensOut        int64   `json:"totalTokensOut,omitempty"`
 	TotalTokens           int64   `json:"totalTokens,omitempty"`
-	CachedTokens          int64   `json:"cachedTokens,omitempty"`    // ← NEW: 缓存 Token
-	ReasoningTokens       int64   `json:"reasoningTokens,omitempty"` // ← NEW: 思考 Token
+	CachedTokens          int64   `json:"cachedTokens,omitempty"`    // Cached tokens
+	ReasoningTokens       int64   `json:"reasoningTokens,omitempty"` // Reasoning tokens
 	TotalCredits          float64 `json:"totalCredits,omitempty"`
 	TotalFreeCredits      float64 `json:"totalFreeCredits,omitempty"`
 	TotalMonthlyCredits   float64 `json:"totalMonthlyCredits,omitempty"`
@@ -265,6 +268,23 @@ type CommandCodeUsagePayload struct {
 
 type CommandCodeResult struct {
 	Usage *CommandCodeUsagePayload `json:"usage"`
+}
+
+type QwenworkQuotaPayload struct {
+	Used          *float64 `json:"used,omitempty"`
+	UsedPercent   *float64 `json:"usedPercent,omitempty"`
+	Plan          string   `json:"plan,omitempty"`
+	IsPersonal    bool     `json:"isPersonal,omitempty"`
+	Remaining     *float64 `json:"remaining,omitempty"`
+	Total         *float64 `json:"total,omitempty"`
+	Monthly       *float64 `json:"monthly,omitempty"`
+	Longterm      *float64 `json:"longterm,omitempty"`
+	Daily         *float64 `json:"daily,omitempty"`
+	NextRefreshAt string   `json:"nextRefreshAt,omitempty"`
+}
+
+type QwenworkResult struct {
+	Quota *QwenworkQuotaPayload `json:"quota"`
 }
 
 type ProviderHandler interface {

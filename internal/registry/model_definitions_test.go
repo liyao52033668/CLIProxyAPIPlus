@@ -432,3 +432,105 @@ func TestWithCodexBuiltinsIncludesImage25Models(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityWebSearchModelFor_GroupInheritanceAndNativeCapabilities(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	const clientID = "test-antigravity-websearch-client"
+
+	reg := GetGlobalRegistry()
+	t.Cleanup(func() {
+		reg.UnregisterClient(clientID)
+	})
+
+	reg.RegisterClient(clientID, "antigravity", []*ModelInfo{
+		{
+			ID:                 "gemini-3-native-only",
+			SupportsWebSearch:  false,
+			NativeCapabilities: &NativeCapabilities{WebSearch: boolPtr(true)},
+		},
+		{
+			ID:                 "gemini-3-vetoed",
+			SupportsWebSearch:  true,
+			NativeCapabilities: &NativeCapabilities{WebSearch: boolPtr(false)},
+		},
+		{
+			ID:                "gemini-3-pro-low",
+			SupportsWebSearch: true,
+		},
+		{
+			ID:                "gemini-3-pro-high",
+			SupportsWebSearch: false,
+		},
+		{
+			ID:                 "gemini-3-pro-medium",
+			SupportsWebSearch:  false,
+			NativeCapabilities: &NativeCapabilities{WebSearch: boolPtr(false)},
+		},
+		{
+			ID:                "gemini-3-pro-image",
+			SupportsWebSearch: true,
+		},
+		{
+			ID:                "gemini-3-flash-high",
+			SupportsWebSearch: false,
+		},
+		{
+			ID:                "gemini-3-flash-lite-high",
+			SupportsWebSearch: true,
+		},
+		{
+			ID:                "gemini-3-base",
+			SupportsWebSearch: true,
+		},
+		{
+			ID:                "gemini-3-base-thinking",
+			SupportsWebSearch: false,
+		},
+		{
+			ID:                "gemini-3-image-only-high",
+			SupportsWebSearch: false,
+		},
+		{
+			ID:                "gemini-3-image-only-image",
+			SupportsWebSearch: true,
+		},
+		{
+			ID:                 "gemini-3-vetoed-sibling-low",
+			SupportsWebSearch:  true,
+			NativeCapabilities: &NativeCapabilities{WebSearch: boolPtr(false)},
+		},
+		{
+			ID:                "gemini-3-vetoed-sibling-high",
+			SupportsWebSearch: false,
+		},
+	})
+
+	tests := []struct {
+		modelID string
+		want    string
+	}{
+		// Explicit native_capabilities.web_search=true works directly without siblings.
+		{modelID: "gemini-3-native-only", want: "gemini-3-native-only"},
+		// Explicit native_capabilities.web_search=false vetoes SupportsWebSearch=true.
+		{modelID: "gemini-3-vetoed", want: ""},
+		// Sibling in the same thinking group grants web search.
+		{modelID: "gemini-3-pro-high", want: "gemini-3-pro-high"},
+		// Explicit false vetoes sibling inheritance.
+		{modelID: "gemini-3-pro-medium", want: ""},
+		// Base model (id == group) grants web search to thinking-group variant.
+		{modelID: "gemini-3-base-thinking", want: "gemini-3-base-thinking"},
+		// Unrelated sub-model family sharing prefix must NOT grant web search.
+		{modelID: "gemini-3-flash-high", want: ""},
+		{modelID: "gemini-3-image-only-high", want: ""},
+		// Sibling vetoed by native_capabilities.web_search=false must NOT grant web search.
+		{modelID: "gemini-3-vetoed-sibling-high", want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.modelID, func(t *testing.T) {
+			if got := AntigravityWebSearchModelFor(tc.modelID); got != tc.want {
+				t.Fatalf("AntigravityWebSearchModelFor(%q) = %q, want %q", tc.modelID, got, tc.want)
+			}
+		})
+	}
+}

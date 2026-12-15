@@ -325,6 +325,7 @@ func run() (exitStatus int) {
 	var devinLogin bool
 	var alysisLogin bool
 	var metaLogin bool
+	var qwenworkLogin bool
 	var projectID string
 	var vertexImport string
 	var vertexImportPrefix string
@@ -379,6 +380,7 @@ func run() (exitStatus int) {
 	flag.BoolVar(&devinLogin, "devin-login", false, "Login to Devin using OAuth")
 	flag.BoolVar(&alysisLogin, "alysis-login", false, "Login to Alysis Code Pro using device flow")
 	flag.BoolVar(&metaLogin, "meta-login", false, "Login to Meta using OAuth")
+	flag.BoolVar(&qwenworkLogin, "qwenwork-login", false, "Login to QwenWork (千问办公) using OAuth device flow")
 	flag.StringVar(&projectID, "project_id", "", "Project ID (Gemini only, not required)")
 	flag.StringVar(&configPath, "config", DefaultConfigPath, "Configure File Path")
 	flag.StringVar(&vertexImport, "vertex-import", "", "Import Vertex service account key JSON file")
@@ -993,6 +995,8 @@ func run() (exitStatus int) {
 		cmd.DoAlysisLogin(cfg, options)
 	} else if metaLogin {
 		cmd.DoMetaLogin(cfg, options)
+	} else if qwenworkLogin {
+		cmd.DoQwenworkLogin(cfg, options)
 	} else {
 		// In cloud deploy mode without config file, just wait for shutdown signals
 		if isCloudDeploy && !configFileExists {

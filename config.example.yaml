@@ -362,6 +362,12 @@ claude:
   # Default false keeps the translation and catalog behavior that predate tool_search support.
   tool-search: true
 
+  # When true, gzip-compress upstream Claude request bodies (>= 4 KiB) sent to
+  # https://api.anthropic.com when compression reduces the payload size. Retries
+  # once uncompressed on HTTP 415 or encoding-rejection HTTP 400 responses.
+  # Default false.
+  upstream-request-compression: false
+
 # When true, enable Gemini CLI internal endpoints (/v1internal:*).
 # Default is false for safety.
 enable-gemini-cli-endpoint: false
@@ -411,6 +417,8 @@ streaming:
 #     prefix: "test" # optional: require calls like "test/gpt-5-codex" to target this credential
 #     disable-cooling: false # optional: per-auth override for auth/model cooldown scheduling
 #     base-url: "https://www.example.com" # use the custom codex API endpoint
+#     websockets: false # optional: enable websocket transport for downstream websocket requests
+#     http-to-websockets: false # optional: route HTTP (JSON/SSE) requests through the Codex websocket transport (images and compact stay on HTTP)
 #     headers:
 #       X-Custom-Header: "custom-value"
 #     proxy-url: "socks5://proxy.example.com:1080" # optional: per-key proxy override
@@ -510,6 +518,11 @@ streaming:
 #    profile-arn: "arn:aws:codewhisperer:us-east-1:..."
 #    proxy-url: "socks5://proxy.example.com:1080" # optional: proxy override
 
+# Optional global Kiro IDE request fingerprint override.
+# Useful if upstream raises the minimum accepted KiroIDE version before a proxy release.
+#kiro-fingerprint:
+#  kiro-version: "1.5.49"
+
 # Kilocode (OAuth-based code assistant)
 # Note: Kilocode uses OAuth device flow authentication.
 # Use the CLI command: ./server --kilo-login
@@ -568,6 +581,7 @@ streaming:
 #         display-name: "Vertex Flash"            # optional catalog display name
 #       - name: "gemini-2.5-pro"
 #         alias: "vertex-pro"
+#         max-context-length: 400000               # optional: override Codex client context window metadata
 #     excluded-models:                            # optional: models to exclude from listing
 #       - "imagen-3.0-generate-002"
 #       - "imagen-*"
@@ -668,7 +682,7 @@ streaming:
 
 # OAuth provider model settings (per channel)
 # Allows overriding model-level capabilities (such as context window) for OAuth credentials.
-# Supported channels: gemini-cli, vertex, aistudio, antigravity, claude, codex, iflow, kiro, github-copilot, kimi, codearts, joycode, gitlab, cursor, qoder, codebuddy, codebuddy-ai, kilo, bt, xai, commandcode, lobsterai, devin, freebuff, alysis, meta.
+# Supported channels: gemini-cli, vertex, aistudio, antigravity, claude, codex, iflow, kiro, github-copilot, kimi, codearts, joycode, gitlab, cursor, qoder, codebuddy, codebuddy-ai, kilo, bt, xai, commandcode, lobsterai, devin, freebuff, alysis, meta, qwenwork.
 # oauth-settings:
 #   codex:
 #     - name: "gpt-6-sol"
@@ -765,3 +779,18 @@ streaming:
 # Login via: ./cli-proxy-api --joycode-login
 # Or use the web OAuth flow at: http://localhost:<port>/v0/oauth/joycode
 # After login, credentials are saved in the auth directory (default: ~/.cli-proxy-api/)
+
+# Qoder provider behavior (optional tuning; defaults shown).
+# qoder:
+#   identity-guard: true              # neutralize third-party agent identity sentences (10605 brand gate)
+#   queue-max-rounds: 3               # max wait rounds per request for upstream 10605 queue (wait mode)
+#   queue-max-wait-seconds: 180       # max single wait
+#   queue-budget-seconds: 600         # total queue wait budget per request
+#   queue-jitter-seconds: 2           # extra 0..N second jitter
+#   queue-wait-mode: visible          # visible/fast: immediate 503 + Retry-After; wait: silent wait then retry
+#   tool-result-keep-chars: 2000      # per-side chars kept when trimming older tool results (0 disables)
+#   tool-result-keep-tail: 1          # number of latest tool results kept intact
+#   structured-tool-history: auto     # auto / on / off
+#   max-request-body-mb: 29           # outbound encoded body cap before local 413
+#   pacing-max-concurrency: 0         # per-credential concurrency gate (0 disables)
+#   pacing-min-gap-ms: 0              # per-credential minimum request gap (0 disables)

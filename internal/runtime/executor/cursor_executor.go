@@ -329,6 +329,8 @@ func (e *CursorExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	reporter := helps.NewUsageReporter(ctx, e.Identifier(), modelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
+	prepareCursorNonStreamRequest(parsed)
+
 	ccSessId := extractClaudeCodeSessionId(req.Payload)
 	conversationId := deriveConversationId(helps.APIKeyFromContext(ctx), ccSessId, parsed.SystemPrompt)
 	params := buildRunRequestParams(resolvedModel, parsed, conversationId, idParams)
@@ -367,7 +369,7 @@ func (e *CursorExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		nil,
 		tokenUsage,
 		nil, // onCheckpoint - non-streaming doesn't persist
-	); streamErr != nil && fullText.Len() == 0 {
+	); streamErr != nil {
 		return resp, classifyCursorError(fmt.Errorf("cursor: stream error: %w", streamErr))
 	}
 
@@ -1251,248 +1253,252 @@ func processH2SessionFrames(
 				}
 				payload = decompressed
 
-				msg, err := cursorproto.DecodeAgentServerMessage(payload)
+				msgs, err := cursorproto.DecodeAgentServerMessages(payload)
 				if err != nil {
 					log.Debugf("cursor: failed to decode server message: %v", err)
 					continue
 				}
 
-				log.Debugf("cursor: decoded server message type=%d", msg.Type)
-				switch msg.Type {
-				case cursorproto.ServerMsgTextDelta:
-					if msg.Text != "" && onText != nil {
-						liveness.markOutput()
-						onText(msg.Text, false)
-					}
-				case cursorproto.ServerMsgThinkingDelta:
-					if msg.Text != "" && onText != nil {
-						liveness.markOutput()
-						onText(msg.Text, true)
-					}
-				case cursorproto.ServerMsgThinkingCompleted:
-					// Handled by caller
-
-				case cursorproto.ServerMsgTurnEnded:
-					log.Debugf("cursor: TurnEnded received, stream will finish")
-					if tokenUsage != nil && msg.HasTurnTokens {
-						tokenUsage.setTurnTotals(msg.TurnInputTokens, msg.TurnOutputTokens,
-							msg.TurnCacheReadTokens, msg.TurnCacheWriteTokens, msg.TurnReasoningTokens)
-					}
-					return nil // clean completion
-
-				case cursorproto.ServerMsgHeartbeat:
-					// Server heartbeat, ignore silently
-					continue
-
-				case cursorproto.ServerMsgInteractionQuery:
-					if err := answerInteractionQuery(msg); err != nil {
-						return err
-					}
-					continue
-
-				case cursorproto.ServerMsgCheckpoint:
-					if onCheckpoint != nil && len(msg.CheckpointData) > 0 {
-						onCheckpoint(msg.CheckpointData)
-					}
-					continue
-
-				case cursorproto.ServerMsgTokenDelta:
-					if tokenUsage != nil && msg.TokenDelta > 0 {
-						tokenUsage.addOutput(msg.TokenDelta)
-					}
-					continue
-
-				case cursorproto.ServerMsgKvGetBlob:
-					blobKey := cursorproto.BlobIdHex(msg.BlobId)
-					data := blobStore[blobKey]
-					if err := writeEncoded(cursorproto.EncodeKvGetBlobResult(msg.KvId, data)); err != nil {
-						return err
-					}
-
-				case cursorproto.ServerMsgKvSetBlob:
-					blobKey := cursorproto.BlobIdHex(msg.BlobId)
-					blobStore[blobKey] = append([]byte(nil), msg.BlobData...)
-					if err := writeEncoded(cursorproto.EncodeKvSetBlobResult(msg.KvId)); err != nil {
-						return err
-					}
-
-				case cursorproto.ServerMsgExecRequestCtx:
-					if err := writeEncoded(cursorproto.EncodeExecRequestContextResult(msg.ExecMsgId, msg.ExecId, mcpTools)); err != nil {
-						return err
-					}
-
-				case cursorproto.ServerMsgExecMcpArgs:
-					if onMcpExec != nil {
-						// A tool call is user-visible output: it satisfies the
-						// first-output clock.
-						liveness.markOutput()
-						// Parallel tool calls arrive as several ExecMcpArgs
-						// frames, often inside the same read. Every call must
-						// reach the client and be answered — frames decoded
-						// while parked used to be dropped, leaving the upstream
-						// waiting on a result that never came.
-						var lateQueue []pendingMcpExec
-
-						// waitForToolResults blocks until tool results are
-						// injected, servicing KV/context/checkpoint frames in
-						// the meantime. ExecMcpArgs frames that arrive while
-						// parked are queued and delivered after this call.
-						waitForToolResults := func() ([]toolResultInfo, error) {
-							for {
-								select {
-								case <-ctx.Done():
-									return nil, ctx.Err()
-								case results, ok := <-toolResultCh:
-									if !ok {
-										return nil, nil
-									}
-									return results, nil
-								case waitData, ok := <-stream.Data():
-									if !ok {
-										return nil, stream.Err()
-									}
-									liveness.markFrame()
-									buf.Write(waitData)
-									for {
-										cb := buf.Bytes()
-										if len(cb) == 0 {
-											break
-										}
-										wf, wp, wc, wok := cursorproto.ParseConnectFrame(cb)
-										if !wok {
-											break
-										}
-										buf.Next(wc)
-										if wf&cursorproto.ConnectEndStreamFlag != 0 {
-											continue
-										}
-										if wp, gzErr = cursorproto.DecompressConnectPayload(wf, wp); gzErr != nil {
-											log.Warnf("cursor: decompress connect payload: %v", gzErr)
-											continue
-										}
-										wmsg, werr := cursorproto.DecodeAgentServerMessage(wp)
-										if werr != nil {
-											continue
-										}
-										switch wmsg.Type {
-										case cursorproto.ServerMsgKvGetBlob:
-											blobKey := cursorproto.BlobIdHex(wmsg.BlobId)
-											d := blobStore[blobKey]
-											if err := writeEncoded(cursorproto.EncodeKvGetBlobResult(wmsg.KvId, d)); err != nil {
-												return nil, err
-											}
-										case cursorproto.ServerMsgKvSetBlob:
-											blobKey := cursorproto.BlobIdHex(wmsg.BlobId)
-											blobStore[blobKey] = append([]byte(nil), wmsg.BlobData...)
-											if err := writeEncoded(cursorproto.EncodeKvSetBlobResult(wmsg.KvId)); err != nil {
-												return nil, err
-											}
-										case cursorproto.ServerMsgExecRequestCtx:
-											if err := writeEncoded(cursorproto.EncodeExecRequestContextResult(wmsg.ExecMsgId, wmsg.ExecId, mcpTools)); err != nil {
-												return nil, err
-											}
-										case cursorproto.ServerMsgCheckpoint:
-											if onCheckpoint != nil && len(wmsg.CheckpointData) > 0 {
-												onCheckpoint(wmsg.CheckpointData)
-											}
-										case cursorproto.ServerMsgInteractionQuery:
-											if err := answerInteractionQuery(wmsg); err != nil {
-												return nil, err
-											}
-										case cursorproto.ServerMsgExecMcpArgs:
-											lateQueue = append(lateQueue, pendingExecFromMsg(wmsg))
-											log.Debugf("cursor: queued parallel mcpArgs while parked: tool=%q callId=%q (queue=%d)", wmsg.McpToolName, wmsg.McpToolCallId, len(lateQueue))
-										}
-									}
-								case <-stream.Done():
-									return nil, stream.Err()
-								}
-							}
+				for _, msg := range msgs {
+					log.Debugf("cursor: decoded server message type=%d", msg.Type)
+					switch msg.Type {
+					case cursorproto.ServerMsgTextDelta:
+						if msg.Text != "" && onText != nil {
+							liveness.markOutput()
+							onText(msg.Text, false)
 						}
+					case cursorproto.ServerMsgThinkingDelta:
+						if msg.Text != "" && onText != nil {
+							liveness.markOutput()
+							onText(msg.Text, true)
+						}
+					case cursorproto.ServerMsgThinkingCompleted:
+						// Handled by caller
 
-						exec := pendingExecFromMsg(msg)
-						for {
-							onMcpExec(exec)
-							if toolResultCh == nil {
-								return nil
-							}
-							log.Debugf("cursor: waiting for tool result on channel (inline mode)...")
-							toolResults, errWait := waitForToolResults()
-							if errWait != nil {
-								return errWait
-							}
-							if toolResults == nil {
-								return nil // result channel closed: session teardown
-							}
-							// Send MCP result. Matching must never silently
-							// fail: a client that normalizes tool-call ids
-							// (upstream ids have been observed to contain
-							// newlines) would otherwise leave the upstream
-							// waiting for a result forever. An unmatched call
-							// is answered with an error result so the turn
-							// cannot stall either.
-							if tr, ok := matchToolResult(toolResults, exec.ToolCallId); ok {
-								log.Debugf("cursor: sending inline MCP result for tool=%s (call id %q)", exec.ToolName, exec.ToolCallId)
-								if err := writeEncoded(cursorproto.EncodeExecMcpResult(exec.ExecMsgId, exec.ExecId, tr.Content, false)); err != nil {
-									return err
-								}
-							} else {
-								log.Warnf("cursor: answering unmatched tool call %q with an error result to avoid stalling the upstream", exec.ToolCallId)
-								if err := writeEncoded(cursorproto.EncodeExecMcpError(exec.ExecMsgId, exec.ExecId, "no tool result was provided for this call")); err != nil {
-									return err
-								}
-							}
-							if len(lateQueue) == 0 {
-								break
-							}
-							// Deliver the next parked parallel call through the
-							// resumed output; its results arrive on a follow-up
-							// request.
-							exec = lateQueue[0]
-							lateQueue = lateQueue[1:]
+					case cursorproto.ServerMsgTurnEnded:
+						log.Debugf("cursor: TurnEnded received, stream will finish")
+						if tokenUsage != nil && msg.HasTurnTokens {
+							tokenUsage.setTurnTotals(msg.TurnInputTokens, msg.TurnOutputTokens,
+								msg.TurnCacheReadTokens, msg.TurnCacheWriteTokens, msg.TurnReasoningTokens)
+						}
+						return nil // clean completion
+
+					case cursorproto.ServerMsgHeartbeat:
+						// Server heartbeat, ignore silently
+						continue
+
+					case cursorproto.ServerMsgInteractionQuery:
+						if err := answerInteractionQuery(msg); err != nil {
+							return err
 						}
 						continue
-					}
 
-				case cursorproto.ServerMsgExecReadArgs:
-					if err := writeEncoded(cursorproto.EncodeExecReadRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); err != nil {
-						return err
-					}
-				case cursorproto.ServerMsgExecWriteArgs:
-					if err := writeEncoded(cursorproto.EncodeExecWriteRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); err != nil {
-						return err
-					}
-				case cursorproto.ServerMsgExecDeleteArgs:
-					if err := writeEncoded(cursorproto.EncodeExecDeleteRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); err != nil {
-						return err
-					}
-				case cursorproto.ServerMsgExecLsArgs:
-					if err := writeEncoded(cursorproto.EncodeExecLsRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); err != nil {
-						return err
-					}
-				case cursorproto.ServerMsgExecGrepArgs:
-					if err := writeEncoded(cursorproto.EncodeExecGrepError(msg.ExecMsgId, msg.ExecId, rejectReason)); err != nil {
-						return err
-					}
-				case cursorproto.ServerMsgExecShellArgs, cursorproto.ServerMsgExecShellStream:
-					if err := writeEncoded(cursorproto.EncodeExecShellRejected(msg.ExecMsgId, msg.ExecId, msg.Command, msg.WorkingDirectory, rejectReason)); err != nil {
-						return err
-					}
-				case cursorproto.ServerMsgExecBgShellSpawn:
-					if err := writeEncoded(cursorproto.EncodeExecBackgroundShellSpawnRejected(msg.ExecMsgId, msg.ExecId, msg.Command, msg.WorkingDirectory, rejectReason)); err != nil {
-						return err
-					}
-				case cursorproto.ServerMsgExecFetchArgs:
-					if err := writeEncoded(cursorproto.EncodeExecFetchError(msg.ExecMsgId, msg.ExecId, msg.Url, rejectReason)); err != nil {
-						return err
-					}
-				case cursorproto.ServerMsgExecDiagnostics:
-					if err := writeEncoded(cursorproto.EncodeExecDiagnosticsResult(msg.ExecMsgId, msg.ExecId)); err != nil {
-						return err
-					}
-				case cursorproto.ServerMsgExecWriteShellStdin:
-					if err := writeEncoded(cursorproto.EncodeExecWriteShellStdinError(msg.ExecMsgId, msg.ExecId, rejectReason)); err != nil {
-						return err
+					case cursorproto.ServerMsgCheckpoint:
+						if onCheckpoint != nil && len(msg.CheckpointData) > 0 {
+							onCheckpoint(msg.CheckpointData)
+						}
+						continue
+
+					case cursorproto.ServerMsgTokenDelta:
+						if tokenUsage != nil && msg.TokenDelta > 0 {
+							tokenUsage.addOutput(msg.TokenDelta)
+						}
+						continue
+
+					case cursorproto.ServerMsgKvGetBlob:
+						blobKey := cursorproto.BlobIdHex(msg.BlobId)
+						data := blobStore[blobKey]
+						if err := writeEncoded(cursorproto.EncodeKvGetBlobResult(msg.KvId, data)); err != nil {
+							return err
+						}
+
+					case cursorproto.ServerMsgKvSetBlob:
+						blobKey := cursorproto.BlobIdHex(msg.BlobId)
+						blobStore[blobKey] = append([]byte(nil), msg.BlobData...)
+						if err := writeEncoded(cursorproto.EncodeKvSetBlobResult(msg.KvId)); err != nil {
+							return err
+						}
+
+					case cursorproto.ServerMsgExecRequestCtx:
+						if err := writeEncoded(cursorproto.EncodeExecRequestContextResult(msg.ExecMsgId, msg.ExecId, mcpTools)); err != nil {
+							return err
+						}
+
+					case cursorproto.ServerMsgExecMcpArgs:
+						if onMcpExec != nil {
+							// A tool call is user-visible output: it satisfies the
+							// first-output clock.
+							liveness.markOutput()
+							// Parallel tool calls arrive as several ExecMcpArgs
+							// frames, often inside the same read. Every call must
+							// reach the client and be answered — frames decoded
+							// while parked used to be dropped, leaving the upstream
+							// waiting on a result that never came.
+							var lateQueue []pendingMcpExec
+
+							// waitForToolResults blocks until tool results are
+							// injected, servicing KV/context/checkpoint frames in
+							// the meantime. ExecMcpArgs frames that arrive while
+							// parked are queued and delivered after this call.
+							waitForToolResults := func() ([]toolResultInfo, error) {
+								for {
+									select {
+									case <-ctx.Done():
+										return nil, ctx.Err()
+									case results, ok := <-toolResultCh:
+										if !ok {
+											return nil, nil
+										}
+										return results, nil
+									case waitData, ok := <-stream.Data():
+										if !ok {
+											return nil, stream.Err()
+										}
+										liveness.markFrame()
+										buf.Write(waitData)
+										for {
+											cb := buf.Bytes()
+											if len(cb) == 0 {
+												break
+											}
+											wf, wp, wc, wok := cursorproto.ParseConnectFrame(cb)
+											if !wok {
+												break
+											}
+											buf.Next(wc)
+											if wf&cursorproto.ConnectEndStreamFlag != 0 {
+												continue
+											}
+											if wp, gzErr = cursorproto.DecompressConnectPayload(wf, wp); gzErr != nil {
+												log.Warnf("cursor: decompress connect payload: %v", gzErr)
+												continue
+											}
+											wmsgs, werr := cursorproto.DecodeAgentServerMessages(wp)
+											if werr != nil {
+												continue
+											}
+											for _, wmsg := range wmsgs {
+												switch wmsg.Type {
+												case cursorproto.ServerMsgKvGetBlob:
+													blobKey := cursorproto.BlobIdHex(wmsg.BlobId)
+													d := blobStore[blobKey]
+													if err := writeEncoded(cursorproto.EncodeKvGetBlobResult(wmsg.KvId, d)); err != nil {
+														return nil, err
+													}
+												case cursorproto.ServerMsgKvSetBlob:
+													blobKey := cursorproto.BlobIdHex(wmsg.BlobId)
+													blobStore[blobKey] = append([]byte(nil), wmsg.BlobData...)
+													if err := writeEncoded(cursorproto.EncodeKvSetBlobResult(wmsg.KvId)); err != nil {
+														return nil, err
+													}
+												case cursorproto.ServerMsgExecRequestCtx:
+													if err := writeEncoded(cursorproto.EncodeExecRequestContextResult(wmsg.ExecMsgId, wmsg.ExecId, mcpTools)); err != nil {
+														return nil, err
+													}
+												case cursorproto.ServerMsgCheckpoint:
+													if onCheckpoint != nil && len(wmsg.CheckpointData) > 0 {
+														onCheckpoint(wmsg.CheckpointData)
+													}
+												case cursorproto.ServerMsgInteractionQuery:
+													if err := answerInteractionQuery(wmsg); err != nil {
+														return nil, err
+													}
+												case cursorproto.ServerMsgExecMcpArgs:
+													lateQueue = append(lateQueue, pendingExecFromMsg(wmsg))
+													log.Debugf("cursor: queued parallel mcpArgs while parked: tool=%q callId=%q (queue=%d)", wmsg.McpToolName, wmsg.McpToolCallId, len(lateQueue))
+												}
+											}
+										}
+									case <-stream.Done():
+										return nil, stream.Err()
+									}
+								}
+							}
+
+							exec := pendingExecFromMsg(msg)
+							for {
+								onMcpExec(exec)
+								if toolResultCh == nil {
+									return nil
+								}
+								log.Debugf("cursor: waiting for tool result on channel (inline mode)...")
+								toolResults, errWait := waitForToolResults()
+								if errWait != nil {
+									return errWait
+								}
+								if toolResults == nil {
+									return nil // result channel closed: session teardown
+								}
+								// Send MCP result. Matching must never silently
+								// fail: a client that normalizes tool-call ids
+								// (upstream ids have been observed to contain
+								// newlines) would otherwise leave the upstream
+								// waiting for a result forever. An unmatched call
+								// is answered with an error result so the turn
+								// cannot stall either.
+								if tr, ok := matchToolResult(toolResults, exec.ToolCallId); ok {
+									log.Debugf("cursor: sending inline MCP result for tool=%s (call id %q)", exec.ToolName, exec.ToolCallId)
+									if err := writeEncoded(cursorproto.EncodeExecMcpResult(exec.ExecMsgId, exec.ExecId, tr.Content, false)); err != nil {
+										return err
+									}
+								} else {
+									log.Warnf("cursor: answering unmatched tool call %q with an error result to avoid stalling the upstream", exec.ToolCallId)
+									if err := writeEncoded(cursorproto.EncodeExecMcpError(exec.ExecMsgId, exec.ExecId, "no tool result was provided for this call")); err != nil {
+										return err
+									}
+								}
+								if len(lateQueue) == 0 {
+									break
+								}
+								// Deliver the next parked parallel call through the
+								// resumed output; its results arrive on a follow-up
+								// request.
+								exec = lateQueue[0]
+								lateQueue = lateQueue[1:]
+							}
+							continue
+						}
+
+					case cursorproto.ServerMsgExecReadArgs:
+						if err := writeEncoded(cursorproto.EncodeExecReadRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); err != nil {
+							return err
+						}
+					case cursorproto.ServerMsgExecWriteArgs:
+						if err := writeEncoded(cursorproto.EncodeExecWriteRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); err != nil {
+							return err
+						}
+					case cursorproto.ServerMsgExecDeleteArgs:
+						if err := writeEncoded(cursorproto.EncodeExecDeleteRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); err != nil {
+							return err
+						}
+					case cursorproto.ServerMsgExecLsArgs:
+						if err := writeEncoded(cursorproto.EncodeExecLsRejected(msg.ExecMsgId, msg.ExecId, msg.Path, rejectReason)); err != nil {
+							return err
+						}
+					case cursorproto.ServerMsgExecGrepArgs:
+						if err := writeEncoded(cursorproto.EncodeExecGrepError(msg.ExecMsgId, msg.ExecId, rejectReason)); err != nil {
+							return err
+						}
+					case cursorproto.ServerMsgExecShellArgs, cursorproto.ServerMsgExecShellStream:
+						if err := writeEncoded(cursorproto.EncodeExecShellRejected(msg.ExecMsgId, msg.ExecId, msg.Command, msg.WorkingDirectory, rejectReason)); err != nil {
+							return err
+						}
+					case cursorproto.ServerMsgExecBgShellSpawn:
+						if err := writeEncoded(cursorproto.EncodeExecBackgroundShellSpawnRejected(msg.ExecMsgId, msg.ExecId, msg.Command, msg.WorkingDirectory, rejectReason)); err != nil {
+							return err
+						}
+					case cursorproto.ServerMsgExecFetchArgs:
+						if err := writeEncoded(cursorproto.EncodeExecFetchError(msg.ExecMsgId, msg.ExecId, msg.Url, rejectReason)); err != nil {
+							return err
+						}
+					case cursorproto.ServerMsgExecDiagnostics:
+						if err := writeEncoded(cursorproto.EncodeExecDiagnosticsResult(msg.ExecMsgId, msg.ExecId)); err != nil {
+							return err
+						}
+					case cursorproto.ServerMsgExecWriteShellStdin:
+						if err := writeEncoded(cursorproto.EncodeExecWriteShellStdinError(msg.ExecMsgId, msg.ExecId, rejectReason)); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -1676,6 +1682,19 @@ func describeAssistantToolCalls(msg gjson.Result) string {
 // bakeToolResultsIntoTurns merges tool results into the last turn's assistant text
 // when there's no active H2 session to resume. This ensures the model sees the
 // full tool interaction context in a new conversation.
+// prepareCursorNonStreamRequest flattens a multi-message request for the
+// non-streaming Execute path. Execute never attaches a checkpoint, and Cursor's
+// Run endpoint rejects structured turns on a conversation without server-side
+// state with "Connect error internal"; it always accepts a flattened UserText
+// transcript, so every multi-message non-streaming request must be flattened.
+func prepareCursorNonStreamRequest(parsed *parsedOpenAIRequest) {
+	if parsed == nil || (len(parsed.Turns) == 0 && len(parsed.ToolResults) == 0) {
+		return
+	}
+	log.Debugf("cursor: non-stream request with %d turn(s) and %d tool result(s), flattening into user text", len(parsed.Turns), len(parsed.ToolResults))
+	flattenConversationIntoUserText(parsed)
+}
+
 // flattenConversationIntoUserText flattens the full conversation history
 // (turns + tool results) into the UserText field as plain text.
 // This is the fallback for cold resume when no checkpoint is available.
@@ -2526,14 +2545,159 @@ func decodeMcpArgsToJSON(args map[string][]byte) string {
 
 // --- Model Discovery ---
 
+const cursorModelsCacheMaxEntries = 256
+
+type cursorModelsCacheEntry struct {
+	models   []*registry.ModelInfo
+	lastUsed time.Time
+}
+
+// cursorModelsCache stores the last successful model list for each auth ID.
+// A transient models request failure must not replace a verified live catalog
+// with the hardcoded cold-start fallback.
+var (
+	cursorModelsCacheMu sync.Mutex
+	cursorModelsCache   = make(map[string]cursorModelsCacheEntry)
+)
+
+// cursorModelsOrFallback returns an independent copy of the last successful
+// list for authID. The hardcoded fallback is used only before that auth has a
+// successful live fetch.
+func cursorModelsOrFallback(authID string) []*registry.ModelInfo {
+	if authID != "" {
+		cursorModelsCacheMu.Lock()
+		entry, ok := cursorModelsCache[authID]
+		if ok && len(entry.models) > 0 {
+			entry.lastUsed = time.Now()
+			cursorModelsCache[authID] = entry
+			models := cloneCursorModelInfos(entry.models)
+			cursorModelsCacheMu.Unlock()
+			return models
+		}
+		cursorModelsCacheMu.Unlock()
+	}
+	return GetCursorFallbackModels()
+}
+
+// cacheCursorModels records a complete, independent snapshot after a
+// successful live fetch. Each success replaces the previous snapshot for the
+// same auth ID, evicting the least-recently-used entry when at capacity.
+func cacheCursorModels(authID string, models []*registry.ModelInfo) {
+	if authID == "" || len(models) == 0 {
+		return
+	}
+	snapshot := cloneCursorModelInfos(models)
+	now := time.Now()
+	cursorModelsCacheMu.Lock()
+	if _, exists := cursorModelsCache[authID]; !exists && len(cursorModelsCache) >= cursorModelsCacheMaxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		for key, entry := range cursorModelsCache {
+			if oldestKey == "" || entry.lastUsed.Before(oldestTime) {
+				oldestKey = key
+				oldestTime = entry.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			delete(cursorModelsCache, oldestKey)
+		}
+	}
+	cursorModelsCache[authID] = cursorModelsCacheEntry{
+		models:   snapshot,
+		lastUsed: now,
+	}
+	cursorModelsCacheMu.Unlock()
+}
+
+func evictCursorModelsCache(authID string) {
+	if authID == "" {
+		return
+	}
+	cursorModelsCacheMu.Lock()
+	delete(cursorModelsCache, authID)
+	cursorModelsCacheMu.Unlock()
+}
+
+func cloneCursorModelInfos(models []*registry.ModelInfo) []*registry.ModelInfo {
+	if len(models) == 0 {
+		return nil
+	}
+	cloned := make([]*registry.ModelInfo, len(models))
+	for i, model := range models {
+		cloned[i] = cloneCursorModelInfo(model)
+	}
+	return cloned
+}
+
+func cloneCursorModelInfo(model *registry.ModelInfo) *registry.ModelInfo {
+	if model == nil {
+		return nil
+	}
+	cloned := *model
+	cloned.SupportedGenerationMethods = append([]string(nil), model.SupportedGenerationMethods...)
+	cloned.SupportedParameters = append([]string(nil), model.SupportedParameters...)
+	cloned.SupportedEndpoints = append([]string(nil), model.SupportedEndpoints...)
+	cloned.SupportedInputModalities = append([]string(nil), model.SupportedInputModalities...)
+	cloned.SupportedOutputModalities = append([]string(nil), model.SupportedOutputModalities...)
+	cloned.ContextWindows = append([]int(nil), model.ContextWindows...)
+	cloned.ContextWindowLabels = append([]string(nil), model.ContextWindowLabels...)
+	cloned.ReasoningEfforts = append([]string(nil), model.ReasoningEfforts...)
+	if model.Thinking != nil {
+		thinking := *model.Thinking
+		thinking.Levels = append([]string(nil), model.Thinking.Levels...)
+		thinking.Modes = append([]string(nil), model.Thinking.Modes...)
+		cloned.Thinking = &thinking
+	}
+	if model.Config != nil {
+		modelConfig := *model.Config
+		if model.Config.OverrideHeader != nil {
+			modelConfig.OverrideHeader = make(map[string]string, len(model.Config.OverrideHeader))
+			for key, value := range model.Config.OverrideHeader {
+				modelConfig.OverrideHeader[key] = value
+			}
+		}
+		cloned.Config = &modelConfig
+	}
+	if model.NativeCapabilities != nil {
+		native := *model.NativeCapabilities
+		if model.NativeCapabilities.WebSearch != nil {
+			webSearch := *model.NativeCapabilities.WebSearch
+			native.WebSearch = &webSearch
+		}
+		cloned.NativeCapabilities = &native
+	}
+	if model.PriceFactor != nil {
+		pf := *model.PriceFactor
+		cloned.PriceFactor = &pf
+	}
+	if model.QoderEnabled != nil {
+		qe := *model.QoderEnabled
+		cloned.QoderEnabled = &qe
+	}
+	if model.PriceFactorPeak != nil {
+		pfp := *model.PriceFactorPeak
+		cloned.PriceFactorPeak = &pfp
+	}
+	if model.PriceFactorValley != nil {
+		pfv := *model.PriceFactorValley
+		cloned.PriceFactorValley = &pfv
+	}
+	return &cloned
+}
+
 // FetchCursorModels retrieves available models from Cursor's API.
 // The account's usable ids (GetUsableModels, including special ids like
 // "default") stay the base catalog; the richer AvailableModels catalog
 // contributes real context limits, thinking/effort parameter definitions and
 // any additional picker ids, so nothing that used to be listed disappears.
 func FetchCursorModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) []*registry.ModelInfo {
+	if auth == nil {
+		return GetCursorFallbackModels()
+	}
+	authID := auth.ID
 	accessToken := cursorAccessToken(auth)
 	if accessToken == "" {
+		evictCursorModelsCache(authID)
 		return GetCursorFallbackModels()
 	}
 
@@ -2563,7 +2727,7 @@ func FetchCursorModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *config
 	var merged []*registry.ModelInfo
 	switch {
 	case len(base) == 0 && len(rich) == 0:
-		return GetCursorFallbackModels()
+		return cursorModelsOrFallback(authID)
 	case len(base) == 0:
 		merged = rich
 	case len(rich) == 0:
@@ -2576,8 +2740,9 @@ func FetchCursorModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *config
 	// decomposition but are hidden from the model list.
 	merged = cursorCleanCatalogFilter(merged)
 	if len(merged) == 0 {
-		return GetCursorFallbackModels()
+		return cursorModelsOrFallback(authID)
 	}
+	cacheCursorModels(authID, merged)
 	return merged
 }
 

@@ -35,6 +35,7 @@ func newAuthManager() *sdkAuth.Manager {
 		sdkAuth.NewLobsterAIAuthenticator(),
 		sdkAuth.NewAlysisAuthenticator(),
 		sdkAuth.NewMetaAuthenticator(),
+		sdkAuth.NewQwenworkAuthenticator(),
 	)
 	return manager
 }

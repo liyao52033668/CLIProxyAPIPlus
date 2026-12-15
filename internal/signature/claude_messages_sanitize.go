@@ -287,23 +287,57 @@ func SanitizeClaudeMessagesSignaturesForTarget(payload []byte, opts ClaudeMessag
 	return output, report
 }
 
+// claudeToolUseProvenanceFields lists tool_use fields that carry provider
+// provenance rather than tool-call payload.
+var claudeToolUseProvenanceFields = map[string]struct{}{
+	"signature":         {},
+	"thoughtSignature":  {},
+	"thought_signature": {},
+	"model":             {},
+}
+
+// stripClaudeToolUseSignatureFields removes foreign signature and provenance
+// fields from one tool_use block by inspecting the block's own keys in a
+// single pass, avoiding per-field root lookups over the whole payload.
 func stripClaudeToolUseSignatureFields(part gjson.Result) (string, bool) {
+	if !part.IsObject() {
+		return part.Raw, false
+	}
 	updated := part.Raw
 	changed := false
-	for _, sigPath := range claudeToolUseProvenancePaths() {
-		if !gjson.Get(updated, sigPath).Exists() {
-			continue
+	remove := func(key string) {
+		if !gjson.Get(updated, key).Exists() {
+			return
 		}
-		updated, _ = sjson.Delete(updated, sigPath)
-		changed = true
+		if next, errDel := sjson.Delete(updated, key); errDel == nil {
+			updated = next
+			changed = true
+		}
 	}
-	if cleaned, ok := deleteEmptyJSONObjectPath(updated, "extra_content.google"); ok {
-		updated = cleaned
-		changed = true
-	}
-	if cleaned, ok := deleteEmptyJSONObjectPath(updated, "extra_content"); ok {
-		updated = cleaned
-		changed = true
+	hasExtraContent := false
+	part.ForEach(func(key, val gjson.Result) bool {
+		name := key.String()
+		if _, isProvenance := claudeToolUseProvenanceFields[name]; isProvenance {
+			remove(name)
+			return true
+		}
+		if name == "extra_content" {
+			hasExtraContent = true
+			if val.IsObject() && val.Get("google").IsObject() && val.Get("google.thought_signature").Exists() {
+				remove("extra_content.google.thought_signature")
+			}
+		}
+		return true
+	})
+	if hasExtraContent {
+		if cleaned, ok := deleteEmptyJSONObjectPath(updated, "extra_content.google"); ok {
+			updated = cleaned
+			changed = true
+		}
+		if cleaned, ok := deleteEmptyJSONObjectPath(updated, "extra_content"); ok {
+			updated = cleaned
+			changed = true
+		}
 	}
 	return updated, changed
 }
@@ -363,10 +397,6 @@ func claudeToolUseSignaturePaths() []string {
 		"thought_signature",
 		"extra_content.google.thought_signature",
 	}
-}
-
-func claudeToolUseProvenancePaths() []string {
-	return append(claudeToolUseSignaturePaths(), "model")
 }
 
 func deleteEmptyJSONObjectPath(raw, path string) (string, bool) {

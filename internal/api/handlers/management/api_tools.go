@@ -20,6 +20,7 @@ import (
 	antigravityAuth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/antigravity"
 	cursorauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/cursor"
 	geminiAuth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/gemini"
+	qwenworkauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/qwenwork"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor"
@@ -84,7 +85,10 @@ func readAPICallBody(reader io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-var antigravityOAuthTokenURL = "https://oauth2.googleapis.com/token"
+var (
+	antigravityOAuthTokenURL = "https://oauth2.googleapis.com/token"
+	qwenworkReadLocalAuth    = qwenworkauth.ReadLocalAuth
+)
 
 type apiCallRequest struct {
 	AuthIndexSnake  *string           `json:"auth_index"`
@@ -235,6 +239,9 @@ func (h *Handler) APICall(c *gin.Context) {
 			tokenRequested = true
 		}
 	}
+	if strings.Contains(body.Data, "$TOKEN$") {
+		tokenRequested = true
+	}
 	if tokenRequested {
 		if auth == nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "valid auth credential required for token substitution"})
@@ -328,13 +335,11 @@ func (h *Handler) APICall(c *gin.Context) {
 		req.Header.Set(key, value)
 	}
 
+	transport, proxied := h.apiCallTransportWithMode(auth)
 	httpClient := &http.Client{
 		Timeout:       h.apiCallTimeout(),
 		CheckRedirect: newAPICallRedirectPolicy(parsedURL, tokenRequested, resolver),
-		Transport: &securedAPICallTransport{
-			base:     h.apiCallTransport(auth),
-			resolver: resolver,
-		},
+		Transport:     newSecuredAPICallTransport(transport, resolver, proxied),
 	}
 
 	resp, errDo := httpClient.Do(req)
@@ -501,6 +506,21 @@ func (h *Handler) resolveTokenForAuth(ctx context.Context, auth *coreauth.Auth) 
 	if provider == "xai" {
 		token, errToken := h.resolveXAIToken(ctx, auth)
 		return token, errToken
+	}
+	if provider == "qwenwork" {
+		creds := qwenworkauth.CredentialsFromAuth(auth)
+		if creds.Token != "" {
+			return creds.Token, nil
+		}
+		if strings.EqualFold(strings.TrimSpace(creds.AuthKind), "local") {
+			local, errLocal := qwenworkReadLocalAuth(creds.AuthDir)
+			if errLocal != nil {
+				return "", errLocal
+			}
+			if local != nil && strings.TrimSpace(local.Token) != "" {
+				return strings.TrimSpace(local.Token), nil
+			}
+		}
 	}
 
 	return tokenValueForAuth(auth), nil
@@ -1138,6 +1158,11 @@ func (h *Handler) apiCallTimeout() time.Duration {
 }
 
 func (h *Handler) apiCallTransport(auth *coreauth.Auth) http.RoundTripper {
+	transport, _ := h.apiCallTransportWithMode(auth)
+	return transport
+}
+
+func (h *Handler) apiCallTransportWithMode(auth *coreauth.Auth) (http.RoundTripper, bool) {
 	var proxyCandidates []string
 	if auth != nil {
 		if proxyStr := strings.TrimSpace(auth.ProxyURL); proxyStr != "" {
@@ -1156,19 +1181,22 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth) http.RoundTripper {
 	}
 
 	for _, proxyStr := range proxyCandidates {
-		if transport := getOrBuildManagementTransport(proxyStr); transport != nil {
-			return transport
+		setting, errParse := proxyutil.Parse(proxyStr)
+		if errParse != nil {
+			continue
+		}
+		switch setting.Mode {
+		case proxyutil.ModeDirect:
+			return proxyutil.NewDirectTransport(), false
+		case proxyutil.ModeProxy:
+			if transport := getOrBuildManagementTransport(proxyStr); transport != nil {
+				return transport, true
+			}
 		}
 	}
 
 	// Return default transport without proxy
-	transport, ok := http.DefaultTransport.(*http.Transport)
-	if !ok || transport == nil {
-		return &http.Transport{Proxy: nil}
-	}
-	clone := transport.Clone()
-	clone.Proxy = nil
-	return clone
+	return proxyutil.NewDirectTransport(), false
 }
 
 type apiKeyConfigEntry interface {
@@ -1723,11 +1751,36 @@ func (h *Handler) enrichCopilotTokenResponse(ctx context.Context, response apiCa
 	if auth == nil || response.Body == "" {
 		return response
 	}
+	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "github-copilot") {
+		return response
+	}
 
 	// Parse the token response to check if it's enterprise (null limited_user_quotas)
 	var tokenResp map[string]any
 	if err := json.Unmarshal([]byte(response.Body), &tokenResp); err != nil {
 		log.WithError(err).Debug("enrichCopilotTokenResponse: failed to parse copilot token response")
+		return response
+	}
+
+	// Fetch quota information from /copilot_internal/user
+	// Derive the base URL from the original token request to support proxies and test servers
+	parsedURL, errParse := url.Parse(originalURL)
+	if errParse != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
+		log.WithError(errParse).Debug("enrichCopilotTokenResponse: failed to parse URL")
+		return response
+	}
+	quotaURL := fmt.Sprintf("%s://%s/copilot_internal/user", parsedURL.Scheme, parsedURL.Host)
+	quotaParsedURL, errParseQuota := url.Parse(quotaURL)
+	if errParseQuota != nil {
+		log.WithError(errParseQuota).Debug("enrichCopilotTokenResponse: failed to parse quota URL")
+		return response
+	}
+	if !h.isTrustedAPICallTokenDestination(quotaParsedURL, auth) {
+		return response
+	}
+	resolver := h.apiCallDNSResolver()
+	if errValidate := validateAPICallURL(ctx, quotaParsedURL, resolver); errValidate != nil {
+		log.WithError(errValidate).Debug("enrichCopilotTokenResponse: quota target not allowed")
 		return response
 	}
 
@@ -1740,15 +1793,6 @@ func (h *Handler) enrichCopilotTokenResponse(ctx context.Context, response apiCa
 	if token == "" {
 		return response
 	}
-
-	// Fetch quota information from /copilot_internal/user
-	// Derive the base URL from the original token request to support proxies and test servers
-	parsedURL, errParse := url.Parse(originalURL)
-	if errParse != nil {
-		log.WithError(errParse).Debug("enrichCopilotTokenResponse: failed to parse URL")
-		return response
-	}
-	quotaURL := fmt.Sprintf("%s://%s/copilot_internal/user", parsedURL.Scheme, parsedURL.Host)
 
 	req, errNewRequest := http.NewRequestWithContext(ctx, http.MethodGet, quotaURL, nil)
 	if errNewRequest != nil {
@@ -1764,9 +1808,11 @@ func (h *Handler) enrichCopilotTokenResponse(ctx context.Context, response apiCa
 	req.Header.Set("Copilot-Integration-Id", "vscode-chat")
 	req.Header.Set("X-Github-Api-Version", "2026-01-09")
 
+	transport, proxied := h.apiCallTransportWithMode(auth)
 	httpClient := &http.Client{
-		Timeout:   h.apiCallTimeout(),
-		Transport: h.apiCallTransport(auth),
+		Timeout:       h.apiCallTimeout(),
+		CheckRedirect: newAPICallRedirectPolicy(quotaParsedURL, true, resolver),
+		Transport:     newSecuredAPICallTransport(transport, resolver, proxied),
 	}
 
 	quotaResp, errDo := httpClient.Do(req)
@@ -1785,7 +1831,7 @@ func (h *Handler) enrichCopilotTokenResponse(ctx context.Context, response apiCa
 		return response
 	}
 
-	quotaBody, errReadAll := io.ReadAll(quotaResp.Body)
+	quotaBody, errReadAll := readAPICallBody(quotaResp.Body, maxAPICallResponseBodyBytes)
 	if errReadAll != nil {
 		log.WithError(errReadAll).Debug("enrichCopilotTokenResponse: failed to read response")
 		return response

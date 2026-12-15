@@ -238,7 +238,8 @@ func AntigravityWebSearchModelFor(modelID string) string {
 	if modelID == "" {
 		return ""
 	}
-	for _, model := range GetGlobalRegistry().GetAvailableModelsByProvider("antigravity") {
+	models := GetGlobalRegistry().GetAvailableModelsByProvider("antigravity")
+	for _, model := range models {
 		if model == nil {
 			continue
 		}
@@ -247,10 +248,70 @@ func AntigravityWebSearchModelFor(modelID string) string {
 			continue
 		}
 		if currentModelID == modelID {
+			if model.NativeCapabilities != nil && model.NativeCapabilities.WebSearch != nil {
+				if *model.NativeCapabilities.WebSearch {
+					return currentModelID
+				}
+				return ""
+			}
 			if model.SupportsWebSearch {
 				return currentModelID
 			}
+			if _, ok := antigravityStaticWebSearchGroup(models, model, currentModelID); ok {
+				return currentModelID
+			}
 			return ""
+		}
+	}
+	return ""
+}
+
+// antigravityStaticWebSearchGroup reports whether a thinking-group variant
+// inherits static native web search support from a sibling model in the same
+// group. An explicit native_capabilities.web_search=false on the model vetoes
+// inheritance.
+func antigravityStaticWebSearchGroup(models []*ModelInfo, model *ModelInfo, modelID string) (string, bool) {
+	if modelID == "" {
+		return "", false
+	}
+	if model != nil && model.NativeCapabilities != nil && model.NativeCapabilities.WebSearch != nil && !*model.NativeCapabilities.WebSearch {
+		return "", false
+	}
+	group := antigravityThinkingGroupPrefix(modelID)
+	if group == "" {
+		return "", false
+	}
+	for _, candidate := range models {
+		if candidate == nil {
+			continue
+		}
+		id := normalizeAntigravityCapabilityModelID(candidate.ID)
+		if id == "" || id == modelID {
+			continue
+		}
+		if id != group && antigravityThinkingGroupPrefix(id) != group {
+			continue
+		}
+		if candidate.NativeCapabilities != nil && candidate.NativeCapabilities.WebSearch != nil {
+			if *candidate.NativeCapabilities.WebSearch {
+				return id, true
+			}
+			continue
+		}
+		if candidate.SupportsWebSearch {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// antigravityThinkingGroupPrefix strips a trailing thinking-level suffix such
+// as -high, -xhigh, or -thinking to recover the shared model family ID.
+func antigravityThinkingGroupPrefix(modelID string) string {
+	modelID = strings.TrimSpace(modelID)
+	for _, suffix := range []string{"-xhigh", "-high", "-medium", "-low", "-minimal", "-thinking", "-tiered"} {
+		if strings.HasSuffix(modelID, suffix) {
+			return strings.TrimSuffix(modelID, suffix)
 		}
 	}
 	return ""
@@ -1209,6 +1270,8 @@ func GetStaticModelDefinitionsByChannel(channel string) []*ModelInfo {
 		return GetLobsterAIModels()
 	case "alysis":
 		return GetAlysisModels()
+	case "qwenwork", "qwork":
+		return GetQwenworkModels()
 	case "meta", "muse":
 		return GetMetaModels()
 	default:
@@ -2074,7 +2137,7 @@ func GetKiroModels() []*ModelInfo {
 			MaxCompletionTokens: 64000,
 			Thinking:            &ThinkingSupport{Min: 1024, Max: 32000, ZeroAllowed: true, DynamicAllowed: true},
 		},
-		// --- 第三方模型 (通过 Kiro 接入) ---
+		// --- Third-party models (via Kiro) ---
 		{
 			ID:                  "kiro-deepseek-3-2",
 			Object:              "model",

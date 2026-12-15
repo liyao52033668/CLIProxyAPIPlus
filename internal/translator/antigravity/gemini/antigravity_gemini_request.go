@@ -151,6 +151,7 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 
 	if strings.Contains(strings.ToLower(modelName), "claude") {
 		rawJSON = SanitizeAntigravityClaudeGeminiRequestSignatures(modelName, rawJSON)
+		rawJSON, _ = translatorcommon.EnsureAntigravityClaudeFunctionCallIDs(modelName, rawJSON)
 	} else {
 		rawJSON = signature.SanitizeGeminiRequestThoughtSignatures(rawJSON, "request.contents")
 	}

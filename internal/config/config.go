@@ -289,6 +289,8 @@ type ClaudeConfig struct {
 	// Trade-off: the response headers wait for the first generating event.
 	// Default is false.
 	StreamBootstrapBuffering bool `yaml:"stream-bootstrap-buffering" json:"stream-bootstrap-buffering"`
+	// UpstreamRequestCompression enables gzip request bodies for https://api.anthropic.com.
+	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
 }
 
 // TLSHandshakeTimeout returns the configured upstream TLS establishment
@@ -389,6 +391,38 @@ type QoderConfig struct {
 	// punctuation is padded with one space, so ordinary requests stay
 	// byte-identical. Defaults to true when unset.
 	IdentityGuard *bool `yaml:"identity-guard,omitempty" json:"identity-guard,omitempty"`
+	// QueueMaxRounds bounds the number of waits for an upstream 10605 queue
+	// signal within a single request. Defaults to 3.
+	QueueMaxRounds *int `yaml:"queue-max-rounds,omitempty" json:"queue-max-rounds,omitempty"`
+	// QueueMaxWaitSeconds caps one queue wait round. Defaults to 180.
+	QueueMaxWaitSeconds *int `yaml:"queue-max-wait-seconds,omitempty" json:"queue-max-wait-seconds,omitempty"`
+	// QueueBudgetSeconds caps the total queue wait budget per request. Defaults to 600.
+	QueueBudgetSeconds *int `yaml:"queue-budget-seconds,omitempty" json:"queue-budget-seconds,omitempty"`
+	// QueueJitterSeconds adds 0..N seconds of jitter to each queue wait. Defaults to 2.
+	QueueJitterSeconds *int `yaml:"queue-jitter-seconds,omitempty" json:"queue-jitter-seconds,omitempty"`
+	// QueueWaitMode controls how a 10605 queue signal is handled: "visible"
+	// (default) and "fast" both return 503 + Retry-After immediately; "wait"
+	// silently waits within the configured rounds and budget before retrying.
+	QueueWaitMode string `yaml:"queue-wait-mode,omitempty" json:"queue-wait-mode,omitempty"`
+	// ToolResultKeepChars is the per-side character budget kept when trimming
+	// older historical tool results. 0 disables trimming. Defaults to 2000.
+	ToolResultKeepChars *int `yaml:"tool-result-keep-chars,omitempty" json:"tool-result-keep-chars,omitempty"`
+	// ToolResultKeepTail is how many of the latest tool results stay intact.
+	// Defaults to 1.
+	ToolResultKeepTail *int `yaml:"tool-result-keep-tail,omitempty" json:"tool-result-keep-tail,omitempty"`
+	// StructuredToolHistory controls structured tool history: "auto" (default),
+	// "on", or "off". Auto enables structured history only for whitelisted
+	// provider families and only when every tool_call_id is present.
+	StructuredToolHistory string `yaml:"structured-tool-history,omitempty" json:"structured-tool-history,omitempty"`
+	// MaxRequestBodyMB caps the encoded outbound request body size in MiB.
+	// Defaults to 29.
+	MaxRequestBodyMB *float64 `yaml:"max-request-body-mb,omitempty" json:"max-request-body-mb,omitempty"`
+	// PacingMaxConcurrency limits concurrent in-flight requests per credential.
+	// 0 disables the gate. Defaults to 0.
+	PacingMaxConcurrency *int `yaml:"pacing-max-concurrency,omitempty" json:"pacing-max-concurrency,omitempty"`
+	// PacingMinGapMs enforces a minimum gap between request starts per credential.
+	// 0 disables pacing. Defaults to 0.
+	PacingMinGapMs *int `yaml:"pacing-min-gap-ms,omitempty" json:"pacing-min-gap-ms,omitempty"`
 }
 
 // IdentityGuardEnabled reports whether outbound identity sentences should be
@@ -399,6 +433,111 @@ func (c QoderConfig) IdentityGuardEnabled() bool {
 		return true
 	}
 	return *c.IdentityGuard
+}
+
+// QueueMaxRoundsValue returns the configured queue retry rounds.
+func (c QoderConfig) QueueMaxRoundsValue() int {
+	if c.QueueMaxRounds == nil || *c.QueueMaxRounds <= 0 {
+		return 3
+	}
+	return *c.QueueMaxRounds
+}
+
+// QueueMaxWaitSecondsValue returns the per-round queue wait cap.
+func (c QoderConfig) QueueMaxWaitSecondsValue() int {
+	if c.QueueMaxWaitSeconds == nil || *c.QueueMaxWaitSeconds <= 0 {
+		return 180
+	}
+	return *c.QueueMaxWaitSeconds
+}
+
+// QueueBudgetSecondsValue returns the total per-request queue budget.
+func (c QoderConfig) QueueBudgetSecondsValue() int {
+	if c.QueueBudgetSeconds == nil || *c.QueueBudgetSeconds <= 0 {
+		return 600
+	}
+	return *c.QueueBudgetSeconds
+}
+
+// QueueJitterSecondsValue returns the queue wait jitter cap.
+func (c QoderConfig) QueueJitterSecondsValue() int {
+	if c.QueueJitterSeconds == nil {
+		return 2
+	}
+	if *c.QueueJitterSeconds < 0 {
+		return 0
+	}
+	return *c.QueueJitterSeconds
+}
+
+// ToolResultKeepCharsValue returns the per-side historical tool result budget.
+func (c QoderConfig) ToolResultKeepCharsValue() int {
+	if c.ToolResultKeepChars == nil {
+		return 2000
+	}
+	if *c.ToolResultKeepChars < 0 {
+		return 0
+	}
+	return *c.ToolResultKeepChars
+}
+
+// ToolResultKeepTailValue returns how many trailing tool results stay intact.
+func (c QoderConfig) ToolResultKeepTailValue() int {
+	if c.ToolResultKeepTail == nil {
+		return 1
+	}
+	if *c.ToolResultKeepTail < 0 {
+		return 0
+	}
+	return *c.ToolResultKeepTail
+}
+
+// QueueWaitModeValue returns the normalized queue wait mode.
+func (c QoderConfig) QueueWaitModeValue() string {
+	switch strings.ToLower(strings.TrimSpace(c.QueueWaitMode)) {
+	case "wait", "silent":
+		return "wait"
+	case "fast":
+		return "fast"
+	default:
+		return "visible"
+	}
+}
+
+// StructuredToolHistoryMode returns the normalized structured history mode.
+func (c QoderConfig) StructuredToolHistoryMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.StructuredToolHistory)) {
+	case "on", "true", "1", "yes", "force":
+		return "on"
+	case "off", "false", "0", "no", "disable", "disabled":
+		return "off"
+	default:
+		return "auto"
+	}
+}
+
+// MaxRequestBodyMBValue returns the outbound request body size cap in MiB.
+func (c QoderConfig) MaxRequestBodyMBValue() float64 {
+	if c.MaxRequestBodyMB == nil || *c.MaxRequestBodyMB <= 0 {
+		return 29
+	}
+	return *c.MaxRequestBodyMB
+}
+
+// PacingMaxConcurrencyValue returns the per-credential concurrency cap.
+func (c QoderConfig) PacingMaxConcurrencyValue() int {
+	if c.PacingMaxConcurrency == nil || *c.PacingMaxConcurrency <= 0 {
+		return 0
+	}
+	return *c.PacingMaxConcurrency
+}
+
+// PacingMinGapMsValue returns the minimum per-credential request gap in ms.
+func (c QoderConfig) PacingMinGapMsValue() int {
+	if c.PacingMinGapMs == nil || *c.PacingMinGapMs <= 0 {
+		return 0
+	}
+	return *c.PacingMinGapMs
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
@@ -874,6 +1013,10 @@ type CodexKey struct {
 
 	// Websockets enables the Responses API websocket transport for this credential.
 	Websockets bool `yaml:"websockets,omitempty" json:"websockets,omitempty"`
+
+	// HTTPToWebsockets routes non-websocket (HTTP) downstream requests through
+	// the Codex upstream websocket transport for this credential.
+	HTTPToWebsockets bool `yaml:"http-to-websockets,omitempty" json:"http-to-websockets,omitempty"`
 
 	// ProxyURL overrides the global proxy setting for this API key if provided.
 	ProxyURL string `yaml:"proxy-url" json:"proxy-url"`

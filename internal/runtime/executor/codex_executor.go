@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -207,7 +208,8 @@ func codexTerminalFailureStatus(body []byte) int {
 	case errorType == "permission_error", errorCode == "forbidden", errorCode == "permission_denied":
 		return http.StatusForbidden
 	case errorType == "rate_limit_error", errorType == "usage_limit_reached",
-		errorCode == "rate_limit_exceeded", errorCode == "usage_limit_reached":
+		errorCode == "rate_limit_exceeded", errorCode == "usage_limit_reached",
+		errorCode == "subscription_sharing_usage_limit_exceeded":
 		return http.StatusTooManyRequests
 	default:
 		return http.StatusBadGateway
@@ -317,12 +319,29 @@ func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 	return httpClient.Do(httpReq)
 }
 
+func unsupportedCodexVideoPartError(from sdktranslator.Format, payload []byte) error {
+	if from != sdktranslator.FormatOpenAI {
+		return nil
+	}
+	if helps.ContainsChatVideoURLPart(payload) {
+		return statusErr{
+			code:          http.StatusBadRequest,
+			msg:           "upstream error: unsupported content part: video_url",
+			requestScoped: true,
+		}
+	}
+	return nil
+}
+
 func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if opts.Alt == "responses/compact" {
 		return e.executeCompact(ctx, auth, req, opts)
 	}
 	if isCodexOpenAIImageRequest(opts) {
 		return e.executeOpenAIImage(ctx, auth, req, opts)
+	}
+	if errVideo := unsupportedCodexVideoPartError(opts.SourceFormat, req.Payload); errVideo != nil {
+		return resp, errVideo
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
@@ -356,6 +375,9 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
 	body = helps.ApplyPayloadConfigWithRequestForExecutor(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", body, originalTranslated, requestedModel, requestPath, opts.Headers)
+	if shouldNormalizeCodexInputAudioToDataURL(baseURL) {
+		body = helps.NormalizeCodexInputAudio(body)
+	}
 	body, _ = sjson.SetBytes(body, "model", baseModel)
 	body, _ = sjson.SetBytes(body, "stream", true)
 	body, _ = sjson.DeleteBytes(body, "previous_response_id")
@@ -496,6 +518,9 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
 	body = helps.ApplyPayloadConfigWithRequestForExecutor(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", body, originalTranslated, requestedModel, requestPath, opts.Headers)
+	if shouldNormalizeCodexInputAudioToDataURL(baseURL) {
+		body = helps.NormalizeCodexInputAudio(body)
+	}
 	body, _ = sjson.SetBytes(body, "model", baseModel)
 	body, _ = sjson.DeleteBytes(body, "stream")
 	body = normalizeCodexInstructions(body)
@@ -543,6 +568,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if isCodexOpenAIImageRequest(opts) {
 		return e.executeOpenAIImageStream(ctx, auth, req, opts)
 	}
+	if errVideo := unsupportedCodexVideoPartError(opts.SourceFormat, req.Payload); errVideo != nil {
+		return nil, errVideo
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	apiKey, baseURL := codexCreds(auth)
@@ -575,6 +603,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
 	body = helps.ApplyPayloadConfigWithRequestForExecutor(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", body, originalTranslated, requestedModel, requestPath, opts.Headers)
+	if shouldNormalizeCodexInputAudioToDataURL(baseURL) {
+		body = helps.NormalizeCodexInputAudio(body)
+	}
 	body, _ = sjson.DeleteBytes(body, "previous_response_id")
 	body, _ = sjson.DeleteBytes(body, "prompt_cache_retention")
 	body, _ = sjson.DeleteBytes(body, "safety_identifier")
@@ -1242,10 +1273,8 @@ func newCodexStatusErrWithCooling(statusCode int, body []byte, modelLevelCooling
 
 func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) statusErr {
 	errCode := statusCode
-	isUsageLimit := isCodexUsageLimitError(body)
-	credentialScoped := isUsageLimit && !modelLevelCooling
-	transientCapacity := !isUsageLimit && isCodexTransientCapacityError(body)
-	if transientCapacity || isUsageLimit {
+	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(body, modelLevelCooling)
+	if transientCapacity || isUsageLimit || isAccountQuota {
 		errCode = http.StatusTooManyRequests
 	}
 	body = classifyCodexStatusError(errCode, body)
@@ -1496,6 +1525,25 @@ func isCodexFreePlanAuth(auth *cliproxyauth.Auth) bool {
 	return strings.EqualFold(strings.TrimSpace(auth.Attributes["plan_type"]), "free")
 }
 
+// isChatGPTCodexBackendBaseURL reports whether baseURL targets the ChatGPT
+// Codex backend (chatgpt.com), which applies stricter payload rules than
+// third-party Responses-compatible endpoints.
+func isChatGPTCodexBackendBaseURL(baseURL string) bool {
+	parsed, errParse := url.Parse(strings.TrimSpace(baseURL))
+	if errParse != nil || parsed == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	return host == "chatgpt.com" || strings.HasSuffix(host, ".chatgpt.com")
+}
+
+// shouldNormalizeCodexInputAudioToDataURL reports whether the target Codex
+// upstream is the ChatGPT Codex backend, which expects input_audio content
+// parts to use a sibling audio_url data URL instead of a nested input_audio object.
+func shouldNormalizeCodexInputAudioToDataURL(baseURL string) bool {
+	return isChatGPTCodexBackendBaseURL(baseURL)
+}
+
 func isCodexResponsesLiteRequest(body []byte, headers http.Header) bool {
 	if strings.EqualFold(strings.TrimSpace(headers.Get(codexResponsesLiteHeader)), "true") {
 		return true
@@ -1511,7 +1559,17 @@ func ensureImageGenerationTool(body []byte, baseModel string, auth *cliproxyauth
 	if isCodexResponsesLiteRequest(body, headers) {
 		return body
 	}
-	if strings.HasSuffix(baseModel, "spark") {
+	modelName := strings.TrimSpace(thinking.ParseSuffix(baseModel).ModelName)
+	docModelName := strings.TrimSpace(thinking.ParseSuffix(gjson.GetBytes(body, "model").String()).ModelName)
+	if modelName == "" {
+		modelName = docModelName
+	}
+	if helps.CodexModelSkipsAutoImageGeneration(modelName) || (docModelName != "" && docModelName != modelName && helps.CodexModelSkipsAutoImageGeneration(docModelName)) {
+		return body
+	}
+	// Retained for compatibility with earlier catalog entries that still carry
+	// a trailing "spark" model suffix.
+	if strings.HasSuffix(modelName, "spark") || strings.HasSuffix(docModelName, "spark") {
 		return body
 	}
 	if isCodexFreePlanAuth(auth) {
@@ -2450,6 +2508,9 @@ func codexErrorCodeOf(errorBody []byte) string {
 // capacity codes keeps its existing handling, so a generic
 // rate_limit_exceeded rejection is never downgraded by message text.
 func isCodexTransientCapacityError(errorBody []byte) bool {
+	if strings.EqualFold(codexErrorCodeOf(errorBody), "server_is_overloaded") {
+		return true
+	}
 	if code := codexErrorCodeOf(errorBody); code != "" &&
 		!strings.EqualFold(code, "turn_rate_limit_exceeded") &&
 		!strings.EqualFold(code, "model_at_capacity") &&
@@ -2501,14 +2562,30 @@ func isCodexOverloadBootstrapFailure(body []byte) bool {
 // healthy credential for days after the limit has already cleared.
 const codexUsageLimitMaxCooldown = 6 * time.Hour
 
+// codexQuotaErrorScope classifies a Codex error body once so HTTP, SSE, and
+// WebSocket error builders share the exact same credential-scope and capacity
+// decisions.
+func codexQuotaErrorScope(body []byte, modelLevelCooling bool) (isUsageLimit bool, isAccountQuota bool, credentialScoped bool, transientCapacity bool) {
+	isUsageLimit = isCodexUsageLimitError(body)
+	isAccountQuota = isCodexAccountQuotaError(body)
+	credentialScoped = isAccountQuota || (isUsageLimit && !modelLevelCooling)
+	transientCapacity = !isUsageLimit && !isAccountQuota && isCodexTransientCapacityError(body)
+	return isUsageLimit, isAccountQuota, credentialScoped, transientCapacity
+}
+
 func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time.Duration {
 	if statusCode != http.StatusTooManyRequests || len(errorBody) == 0 {
 		return nil
 	}
 	// Codex emits quota resets either nested under "error" or at the top level;
 	// match both layouts case-insensitively.
-	for _, quota := range []gjson.Result{gjson.GetBytes(errorBody, "error"), gjson.ParseBytes(errorBody)} {
-		if !strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") {
+	for _, quota := range []gjson.Result{
+		gjson.GetBytes(errorBody, "error"),
+		gjson.ParseBytes(errorBody),
+		gjson.GetBytes(errorBody, "body.error"),
+		gjson.GetBytes(errorBody, "response.error"),
+	} {
+		if !isCodexRetryAfterQuotaObject(quota) {
 			continue
 		}
 		if resetsAt := quota.Get("resets_at").Int(); resetsAt > 0 {
@@ -2549,6 +2626,59 @@ func isCodexUsageLimitError(errorBody []byte) bool {
 		}
 	}
 	return false
+}
+
+// isCodexBillingQuotaError reports whether the error body represents
+// structured billing/credit quota exhaustion that applies to the whole
+// credential.
+func isCodexBillingQuotaError(errorBody []byte) bool {
+	if len(errorBody) == 0 {
+		return false
+	}
+	for _, path := range []string{"error.code", "code", "body.error.code", "response.error.code"} {
+		switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(errorBody, path).String())) {
+		case "insufficient_quota", "credit_balance_exhausted":
+			return true
+		}
+	}
+	for _, path := range []string{"error.type", "type", "body.error.type", "response.error.type"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(errorBody, path).String()), "insufficient_quota") {
+			return true
+		}
+	}
+	return false
+}
+
+// isCodexSubscriptionSharingUsageLimitError reports whether the error body
+// represents a ChatGPT account-wide Subscription Sharing usage limit exhaustion
+// (code == "subscription_sharing_usage_limit_exceeded"). Because the limit
+// applies to the ChatGPT account rather than a single model, it always produces
+// a credential-scoped HTTP 429 cooldown even when model-level cooling is enabled.
+func isCodexSubscriptionSharingUsageLimitError(errorBody []byte) bool {
+	if len(errorBody) == 0 {
+		return false
+	}
+	for _, path := range []string{"error.code", "code", "body.error.code", "response.error.code"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(errorBody, path).String()), "subscription_sharing_usage_limit_exceeded") {
+			return true
+		}
+	}
+	return false
+}
+
+// isCodexAccountQuotaError reports whether the error body represents an
+// account-wide quota exhaustion (billing quota or ChatGPT Subscription Sharing
+// usage limit) that always applies to the entire credential regardless of
+// model-level cooling.
+func isCodexAccountQuotaError(errorBody []byte) bool {
+	return isCodexBillingQuotaError(errorBody) || isCodexSubscriptionSharingUsageLimitError(errorBody)
+}
+
+func isCodexRetryAfterQuotaObject(quota gjson.Result) bool {
+	if strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(quota.Get("code").String()), "subscription_sharing_usage_limit_exceeded")
 }
 
 func codexCreds(a *cliproxyauth.Auth) (apiKey, baseURL string) {

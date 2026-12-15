@@ -21,6 +21,7 @@ func (p qoderProvider) Check(ctx context.Context, input ProviderInput) (Provider
 	// User-Agent version tracks the live qodercli channel, same as the executor path.
 	headers := mergeHeaders(p.config.Headers, map[string]string{
 		"User-Agent": "qoder/" + qoderauth.GetCosyVersion(),
+		"Accept":     "application/json",
 	})
 	response, err := p.caller.CallManagementAPI(ctx, apicall.Request{
 		AuthIndex: input.Identity.Identity,

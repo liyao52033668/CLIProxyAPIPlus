@@ -197,3 +197,80 @@ func TestBuildClaudeToolNames_DeclaredToolsPrecedeHistory(t *testing.T) {
 		t.Fatalf("history tool.x = %q, want prefix tool_x_", names.claudeName("tool.x"))
 	}
 }
+
+func TestResponsesCustomToolNames_IncludesUniqueNamespaceChildName(t *testing.T) {
+	reqJSON := []byte(`{
+		"tools": [
+			{
+				"type": "namespace",
+				"name": "editor",
+				"tools": [
+					{"type": "custom", "name": "apply_patch", "description": "Apply a patch"},
+					{"type": "custom", "name": "ambiguous", "description": "Ambiguous A"}
+				]
+			},
+			{
+				"type": "namespace",
+				"name": "other",
+				"tools": [
+					{"type": "custom", "name": "ambiguous", "description": "Ambiguous B"}
+				]
+			},
+			{
+				"type": "function",
+				"name": "direct_win",
+				"parameters": {"type": "object"}
+			},
+			{
+				"type": "namespace",
+				"name": "shadow",
+				"tools": [
+					{"type": "custom", "name": "direct_win", "description": "Shadowed by direct"}
+				]
+			}
+		]
+	}`)
+
+	customNames := responsesCustomToolNames(reqJSON)
+	if _, ok := customNames["apply_patch"]; !ok {
+		t.Fatalf("expected unique namespace custom child name \"apply_patch\" in customNames: %#v", customNames)
+	}
+	if _, ok := customNames["ambiguous"]; ok {
+		t.Fatalf("ambiguous namespace child name must not be registered in customNames: %#v", customNames)
+	}
+	if _, ok := customNames["direct_win"]; ok {
+		t.Fatalf("direct-owned name must not be registered as custom child: %#v", customNames)
+	}
+
+	// Verify uniqueNamespaceChildWinner directly.
+	winners := responsesToolWinners(gjson.ParseBytes(reqJSON), false)
+	winner, ok := uniqueNamespaceChildWinner(winners, "apply_patch")
+	if !ok || winner.namespace != "editor" || winner.childName != "apply_patch" {
+		t.Fatalf("uniqueNamespaceChildWinner(apply_patch) = (%+v, %v), want editor/apply_patch", winner, ok)
+	}
+	if _, ok := uniqueNamespaceChildWinner(winners, "ambiguous"); ok {
+		t.Fatal("uniqueNamespaceChildWinner(ambiguous) unexpectedly matched")
+	}
+	if _, ok := uniqueNamespaceChildWinner(winners, "direct_win"); ok {
+		t.Fatal("uniqueNamespaceChildWinner(direct_win) unexpectedly matched when direct tool exists")
+	}
+
+	// Verify end-to-end non-stream response translation when Claude emits bare child name.
+	claudeResp := []byte(strings.Join([]string{
+		`data: {"type":"message_start","message":{"id":"msg_ns_custom","usage":{"input_tokens":10,"output_tokens":5}}}`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_ns_0","name":"apply_patch","input":{"input":"*** Begin Patch"}}}`,
+		`data: {"type":"content_block_stop","index":0}`,
+		`data: {"type":"message_stop"}`,
+	}, "\n"))
+	translated := ConvertClaudeResponseToOpenAIResponsesNonStream(context.Background(), "claude-sonnet-4-6", reqJSON, nil, claudeResp, nil)
+	outputItem := gjson.GetBytes(translated, "output.0")
+	if outputItem.Get("type").String() != "custom_tool_call" {
+		t.Fatalf("output.0.type = %q, want custom_tool_call; full=%s", outputItem.Get("type").String(), string(translated))
+	}
+	if outputItem.Get("name").String() != "apply_patch" || outputItem.Get("namespace").String() != "editor" {
+		t.Fatalf("output.0 name/namespace = %q/%q, want apply_patch/editor", outputItem.Get("name").String(), outputItem.Get("namespace").String())
+	}
+	if outputItem.Get("input").String() != "*** Begin Patch" {
+		t.Fatalf("output.0.input = %q, want unwrapped patch text", outputItem.Get("input").String())
+	}
+}

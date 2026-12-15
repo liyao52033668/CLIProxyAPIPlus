@@ -29,6 +29,9 @@ func ConvertInteractionsRequestToAntigravity(modelName string, inputRawJSON []by
 		out, _ = sjson.DeleteBytes(out, "request.tools")
 	}
 	out = rewriteInteractionsFunctionNames(out, functionNameMap)
+	if strings.Contains(strings.ToLower(modelName), "claude") {
+		out, _ = translatorcommon.EnsureAntigravityClaudeFunctionCallIDs(modelName, out)
+	}
 	out = attachDefaultAntigravitySafetySettings(out)
 	return out
 }

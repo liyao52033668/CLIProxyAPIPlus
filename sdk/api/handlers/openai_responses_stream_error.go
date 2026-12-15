@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/clienterror"
 )
 
 type openAIResponsesStreamErrorChunk struct {
@@ -102,6 +104,9 @@ func BuildOpenAIResponsesStreamErrorChunk(status int, errText string, sequenceNu
 	}
 
 	code := openAIResponsesStreamErrorCode(status)
+	if status == http.StatusForbidden && clienterror.IsDevinContentPolicyText(errText) {
+		code = "unauthorized_client"
+	}
 
 	trimmed := strings.TrimSpace(errText)
 	if trimmed != "" && json.Valid([]byte(trimmed)) {

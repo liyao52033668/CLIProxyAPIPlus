@@ -9,6 +9,14 @@ func TestNormalizeClaudeToolInputSchema(t *testing.T) {
 		expected string
 	}{
 		{
+			name:     "mutually exclusive allOf properties forbid only the conflicting field",
+			input:    `{"properties":{"mode":{"enum":["read"]}},"allOf":[{"properties":{"mode":{"const":"write"}}}]}`,
+			expected: `{"type":"object","properties":{"mode":{"not":{}}}}`,
+		}, {
+			name:     "disjoint root and oneOf enums stay impossible when required",
+			input:    `{"properties":{"mode":{"const":"read"}},"required":["mode"],"oneOf":[{"properties":{"mode":{"const":"write"}}},{"properties":{"mode":{"const":"delete"}}}]}`,
+			expected: `{"type":"object","required":["mode"],"properties":{"mode":{"not":{}}}}`,
+		}, {
 			name: "root anyOf without type",
 			input: `{
 				"anyOf": [
@@ -102,6 +110,115 @@ func TestNormalizeClaudeToolInputSchema(t *testing.T) {
 			name:     "boolean schema",
 			input:    `true`,
 			expected: `{"type":"object","properties":{}}`,
+		},
+		{
+			name: "allOf processed before oneOf preserves base metadata and intersects union enum",
+			input: `{
+				"type": "object",
+				"allOf": [
+					{
+						"type": "object",
+						"properties": {
+							"mode": {"type": "string", "description": "execution mode"},
+							"shared": {"type": "string", "minLength": 1}
+						},
+						"required": ["mode"]
+					},
+					{
+						"type": "object",
+						"properties": {
+							"shared": {"description": "shared field", "enum": ["x", "y"]}
+						}
+					}
+				],
+				"oneOf": [
+					{"properties": {"mode": {"const": "fast"}, "fast_opt": {"type": "boolean"}}},
+					{"properties": {"mode": {"const": "safe"}, "safe_opt": {"type": "integer"}}}
+				]
+			}`,
+			expected: `{
+				"type": "object",
+				"properties": {
+					"mode": {"type": "string", "description": "execution mode", "enum": ["fast", "safe"]},
+					"shared": {"type": "string", "minLength": 1, "description": "shared field", "enum": ["x", "y"]},
+					"fast_opt": {"type": "boolean"},
+					"safe_opt": {"type": "integer"}
+				},
+				"required": ["mode"]
+			}`,
+		},
+		{
+			name: "nested allOf inside anyOf branch is flattened",
+			input: `{
+				"anyOf": [
+					{
+						"allOf": [
+							{"properties": {"kind": {"type": "string", "const": "a"}}},
+							{"properties": {"payload": {"type": "string"}}}
+						]
+					},
+					{
+						"properties": {"kind": {"type": "string", "const": "b"}, "count": {"type": "integer"}}
+					}
+				]
+			}`,
+			expected: `{
+				"type": "object",
+				"properties": {
+					"kind": {"type": "string", "enum": ["a", "b"]},
+					"payload": {"type": "string"},
+					"count": {"type": "integer"}
+				}
+			}`,
+		},
+		{
+			name: "union property with empty discrete sets never emits empty enum array",
+			input: `{
+				"anyOf": [
+					{"properties": {"tag": {"type": "string", "enum": ["a"], "const": "b"}}},
+					{"properties": {"tag": {"type": "string", "enum": []}}}
+				]
+			}`,
+			expected: `{
+				"type": "object",
+				"properties": {
+					"tag": {"type": "string", "not": {}}
+				}
+			}`,
+		},
+		{
+			name: "union merges distinct types and deduplicates canonical JSON numbers and objects",
+			input: `{
+				"anyOf": [
+					{"properties": {"val": {"type": "integer", "enum": [1, {"b": 2, "a": 1}]}}},
+					{"properties": {"val": {"type": "string", "enum": [1.0, 1e0, {"a": 1, "b": 2}, "ok"]}}}
+				]
+			}`,
+			expected: `{
+				"type": "object",
+				"properties": {
+					"val": {"type": ["integer", "string"], "enum": [1, {"b": 2, "a": 1}, "ok"]}
+				}
+			}`,
+		},
+		{
+			name: "root enum intersected with union enum covering all object branches",
+			input: `{
+				"type": "object",
+				"properties": {
+					"action": {"type": "string", "enum": ["read", "write", "delete"]}
+				},
+				"oneOf": [
+					{"properties": {"action": {"const": "read"}}},
+					{"properties": {"action": {"const": "write"}}}
+				]
+			}`,
+			expected: `{
+				"type": "object",
+				"properties": {
+					"action": {"type": "string", "enum": ["read", "write"]}
+				}
+			}`,
 		},
 	}
 

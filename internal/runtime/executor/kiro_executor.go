@@ -145,6 +145,19 @@ func applyDynamicFingerprint(req *http.Request, auth *cliproxyauth.Auth) {
 		keyPrefix+"...", fp.StreamingSDKVersion, fp.OSType, fp.OSVersion, fp.KiroVersion)
 }
 
+// isKiroUnsupportedClientVersionError reports whether an upstream error body
+// rejects the KiroIDE client version (403 FEATURE_NOT_SUPPORTED with a version
+// message). Such a rejection is not retryable by token refresh.
+func isKiroUnsupportedClientVersionError(body string) bool {
+	if !strings.Contains(body, "FEATURE_NOT_SUPPORTED") {
+		return false
+	}
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "version of kiro") ||
+		strings.Contains(lower, "no longer supported") ||
+		strings.Contains(lower, "update to the latest version")
+}
+
 // PrepareRequest prepares the HTTP request before execution.
 func (e *KiroExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
 	if req == nil {
@@ -550,6 +563,12 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 					return resp, statusErr{code: httpResp.StatusCode, msg: "account suspended: " + string(respBody)}
 				}
 
+				if isKiroUnsupportedClientVersionError(respBodyStr) {
+					fp := kiroauth.GlobalFingerprintManager().GetFingerprint(getAccountKey(auth))
+					log.Errorf("kiro: upstream rejected KiroIDE client version %q (403 FEATURE_NOT_SUPPORTED); update CLIProxyAPIPlus or set kiro-fingerprint.kiro-version in config.yaml", fp.KiroVersion)
+					return resp, statusErr{code: httpResp.StatusCode, msg: string(respBody)}
+				}
+
 				// Check if this looks like a token-related 403 (some APIs return 403 for expired tokens)
 				isTokenRelated := strings.Contains(respBodyStr, "token") ||
 					strings.Contains(respBodyStr, "expired") ||
@@ -601,7 +620,8 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 				}
 			}()
 
-			content, toolUses, usageInfo, stopReason, err := e.parseEventStream(httpResp.Body)
+			var stats helps.KiroUsageState
+			content, toolUses, usageInfo, stopReason, err := e.parseEventStreamWithUsage(httpResp.Body, &stats)
 			if err != nil {
 				helps.RecordAPIResponseError(ctx, e.cfg, err)
 				return resp, err
@@ -609,8 +629,8 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 
 			// Fallback for usage if missing from upstream
 
-			// 1. Estimate InputTokens if missing
-			if usageInfo.InputTokens == 0 {
+			// 1. Estimate InputTokens if missing (skip on 100% cache hits where cache counts were reported)
+			if !stats.HasInput && !kiroHasInputUsage(usageInfo) {
 				if enc, encErr := helps.TokenizerForModel(req.Model); encErr == nil {
 					if inp, countErr := helps.CountOpenAIChatTokens(enc, opts.OriginalRequest); countErr == nil {
 						usageInfo.InputTokens = inp
@@ -619,7 +639,7 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 			}
 
 			// 2. Estimate OutputTokens if missing and content is available
-			if usageInfo.OutputTokens == 0 && len(content) > 0 {
+			if !stats.HasOutput && usageInfo.OutputTokens == 0 && len(content) > 0 {
 				// Use tiktoken for more accurate output token calculation
 				if enc, encErr := helps.TokenizerForModel(req.Model); encErr == nil {
 					if tokenCount, countErr := enc.Count(content); countErr == nil {
@@ -636,7 +656,7 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 			}
 
 			// 3. Update TotalTokens
-			usageInfo.TotalTokens = usageInfo.InputTokens + usageInfo.OutputTokens
+			finalizeKiroUsageTotal(&usageInfo)
 
 			helps.AppendAPIResponseChunk(ctx, e.cfg, []byte(content))
 			reporter.Publish(ctx, usageInfo)
@@ -986,6 +1006,12 @@ func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliprox
 					cooldownMgr.SetCooldown(tokenKey, kiroauth.LongCooldown, kiroauth.CooldownReasonSuspended)
 					log.Errorf("kiro: stream account is suspended, token %s set to cooldown for %v", tokenKey, kiroauth.LongCooldown)
 					return nil, statusErr{code: httpResp.StatusCode, msg: "account suspended: " + string(respBody)}
+				}
+
+				if isKiroUnsupportedClientVersionError(respBodyStr) {
+					fp := kiroauth.GlobalFingerprintManager().GetFingerprint(getAccountKey(auth))
+					log.Errorf("kiro: stream upstream rejected KiroIDE client version %q (403 FEATURE_NOT_SUPPORTED); update CLIProxyAPIPlus or set kiro-fingerprint.kiro-version in config.yaml", fp.KiroVersion)
+					return nil, statusErr{code: httpResp.StatusCode, msg: string(respBody)}
 				}
 
 				// Check if this looks like a token-related 403 (some APIs return 403 for expired tokens)

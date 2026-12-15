@@ -14,6 +14,16 @@ type statusError struct {
 func (e statusError) Error() string   { return e.body }
 func (e statusError) StatusCode() int { return e.status }
 
+type statusResponseBodyError struct {
+	status int
+	msg    string
+	body   []byte
+}
+
+func (e statusResponseBodyError) Error() string        { return e.msg }
+func (e statusResponseBodyError) StatusCode() int      { return e.status }
+func (e statusResponseBodyError) ResponseBody() []byte { return e.body }
+
 func TestIsRequestFaultStructuredIdentifiers(t *testing.T) {
 	for _, code := range []string{
 		"cyber_policy",
@@ -136,5 +146,54 @@ func TestIsRequestFault(t *testing.T) {
 				t.Fatalf("IsRequestFault(%d, %v) = %t, want %t", tc.status, tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIsDevinContentPolicyAndRequestFault(t *testing.T) {
+	const devinMsg = "devin upstream error (permission_denied): Your request was blocked by our content policy."
+
+	if !IsDevinContentPolicyText(devinMsg) {
+		t.Fatalf("IsDevinContentPolicyText(%q) = false, want true", devinMsg)
+	}
+	if !IsDevinContentPolicyText("  DEVIN UPSTREAM ERROR (PERMISSION_DENIED): Blocked By Our Content Policy  ") {
+		t.Fatalf("IsDevinContentPolicyText should match case-insensitively")
+	}
+	if IsDevinContentPolicyText("devin upstream error (permission_denied): insufficient credits") {
+		t.Fatalf("non-policy 403 must not match IsDevinContentPolicyText")
+	}
+	if IsDevinContentPolicyText("") {
+		t.Fatalf("empty text must not match IsDevinContentPolicyText")
+	}
+
+	plainErr := statusError{status: http.StatusForbidden, body: devinMsg}
+	if !IsDevinContentPolicyError(0, plainErr) {
+		t.Fatalf("IsDevinContentPolicyError(0, plainErr) = false, want true")
+	}
+	if !IsRequestFault(http.StatusForbidden, plainErr) {
+		t.Fatalf("IsRequestFault(403, plainErr) = false, want true")
+	}
+	if !IsRequestFault(0, plainErr) {
+		t.Fatalf("IsRequestFault(0, plainErr) = false, want true")
+	}
+
+	bodyErr := statusResponseBodyError{
+		status: http.StatusForbidden,
+		msg:    "forbidden",
+		body:   []byte(devinMsg),
+	}
+	if !IsDevinContentPolicyError(0, bodyErr) {
+		t.Fatalf("IsDevinContentPolicyError should inspect ResponseBody()")
+	}
+	if !IsRequestFault(0, bodyErr) {
+		t.Fatalf("IsRequestFault should treat ResponseBody() Devin policy rejection as request fault")
+	}
+
+	// Wrong status code must not match.
+	if IsDevinContentPolicyError(http.StatusTooManyRequests, errors.New(devinMsg)) {
+		t.Fatalf("429 must not match IsDevinContentPolicyError")
+	}
+	// Regular 403 permission error must remain a credential fault (not request fault).
+	if IsRequestFault(http.StatusForbidden, errors.New("devin upstream error (permission_denied): account suspended")) {
+		t.Fatalf("regular 403 must not be classified as a request fault")
 	}
 }

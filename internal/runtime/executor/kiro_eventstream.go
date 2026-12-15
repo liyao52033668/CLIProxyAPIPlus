@@ -4,15 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
-
-	"encoding/json"
-
 	kiroclaude "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/kiro/claude"
 	kirocommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/kiro/common"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
@@ -44,11 +42,47 @@ type eventStreamMessage struct {
 // NOTE: Request building functions moved to internal/translator/kiro/claude/kiro_claude_request.go
 // The executor now uses kiroclaude.BuildKiroPayload() instead
 
+// kiroHasInputUsage reports whether any input or cache token count is populated.
+func kiroHasInputUsage(detail usage.Detail) bool {
+	return detail.InputTokens > 0 || detail.CacheReadTokens > 0 || detail.CacheCreationTokens > 0
+}
+
+// finalizeKiroUsageTotal derives TotalTokens from the breakdown only when the
+// upstream did not report an explicit total.
+func finalizeKiroUsageTotal(detail *usage.Detail) {
+	if detail == nil || detail.TotalTokens != 0 {
+		return
+	}
+	detail.TotalTokens = detail.InputTokens +
+		detail.OutputTokens +
+		detail.ReasoningTokens +
+		detail.CacheReadTokens +
+		detail.CacheCreationTokens
+}
+
+// applyKiroContextUsageFallback estimates input tokens from the context usage
+// percentage when the upstream supplied no precise input token counts.
+func applyKiroContextUsageFallback(detail *usage.Detail, contextUsagePercentage float64, hasPreciseInputUsage bool) (int64, bool) {
+	if detail == nil || contextUsagePercentage <= 0 || hasPreciseInputUsage {
+		return 0, false
+	}
+	calculatedInputTokens := int64(contextUsagePercentage * 200000 / 100)
+	if calculatedInputTokens <= 0 {
+		return 0, false
+	}
+	detail.InputTokens = calculatedInputTokens
+	return calculatedInputTokens, true
+}
+
 // parseEventStream parses AWS Event Stream binary format.
 // Extracts text content, tool uses, and stop_reason from the response.
 // Supports embedded [Called ...] tool calls and input buffering for toolUseEvent.
 // Returns: content, toolUses, usageInfo, stopReason, error
 func (e *KiroExecutor) parseEventStream(body io.Reader) (string, []kiroclaude.KiroToolUse, usage.Detail, string, error) {
+	return e.parseEventStreamWithUsage(body, &helps.KiroUsageState{})
+}
+
+func (e *KiroExecutor) parseEventStreamWithUsage(body io.Reader, stats *helps.KiroUsageState) (string, []kiroclaude.KiroToolUse, usage.Detail, string, error) {
 	var content strings.Builder
 	var toolUses []kiroclaude.KiroToolUse
 	var usageInfo usage.Detail
@@ -58,9 +92,6 @@ func (e *KiroExecutor) parseEventStream(body io.Reader) (string, []kiroclaude.Ki
 	// Tool use state tracking for input buffering and deduplication
 	processedIDs := make(map[string]bool)
 	var currentToolUse *kiroclaude.ToolUseState
-
-	// Upstream usage tracking - Kiro API returns credit usage and context percentage
-	var upstreamContextPercentage float64 // Context usage percentage from upstream (e.g., 78.56)
 
 	for {
 		msg, eventErr := e.readEventStreamMessage(reader)
@@ -121,6 +152,7 @@ func (e *KiroExecutor) parseEventStream(body io.Reader) (string, []kiroclaude.Ki
 			log.Debugf("kiro: parseEventStream found stopReason (top-level): %s", stopReason)
 		}
 
+		stats.Observe(&usageInfo, event)
 		// Handle different event types
 		switch eventType {
 		case "followupPromptEvent":
@@ -200,14 +232,6 @@ func (e *KiroExecutor) parseEventStream(body io.Reader) (string, []kiroclaude.Ki
 			currentToolUse = newState
 			toolUses = append(toolUses, completedToolUses...)
 
-		case "supplementaryWebLinksEvent":
-			if inputTokens, ok := event["inputTokens"].(float64); ok {
-				usageInfo.InputTokens = int64(inputTokens)
-			}
-			if outputTokens, ok := event["outputTokens"].(float64); ok {
-				usageInfo.OutputTokens = int64(outputTokens)
-			}
-
 		case "messageStopEvent", "message_stop":
 			// Handle message stop events which may contain stop_reason
 			if sr := kirocommon.GetString(event, "stop_reason"); sr != "" {
@@ -219,118 +243,9 @@ func (e *KiroExecutor) parseEventStream(body io.Reader) (string, []kiroclaude.Ki
 				log.Debugf("kiro: parseEventStream found stopReason in messageStopEvent: %s", stopReason)
 			}
 
-		case "messageMetadataEvent", "metadataEvent":
-			// Handle message metadata events which contain token counts
-			// Official format: { tokenUsage: { outputTokens, totalTokens, uncachedInputTokens, cacheReadInputTokens, cacheWriteInputTokens, contextUsagePercentage } }
-			var metadata map[string]any
-			if m, ok := event["messageMetadataEvent"].(map[string]any); ok {
-				metadata = m
-			} else if m, ok := event["metadataEvent"].(map[string]any); ok {
-				metadata = m
-			} else {
-				metadata = event // event itself might be the metadata
-			}
-
-			// Check for nested tokenUsage object (official format)
-			if tokenUsage, ok := metadata["tokenUsage"].(map[string]any); ok {
-				// outputTokens - precise output token count
-				if outputTokens, ok := tokenUsage["outputTokens"].(float64); ok {
-					usageInfo.OutputTokens = int64(outputTokens)
-					log.Infof("kiro: parseEventStream found precise outputTokens in tokenUsage: %d", usageInfo.OutputTokens)
-				}
-				// totalTokens - precise total token count
-				if totalTokens, ok := tokenUsage["totalTokens"].(float64); ok {
-					usageInfo.TotalTokens = int64(totalTokens)
-					log.Infof("kiro: parseEventStream found precise totalTokens in tokenUsage: %d", usageInfo.TotalTokens)
-				}
-				// uncachedInputTokens - input tokens not from cache
-				if uncachedInputTokens, ok := tokenUsage["uncachedInputTokens"].(float64); ok {
-					usageInfo.InputTokens = int64(uncachedInputTokens)
-					log.Infof("kiro: parseEventStream found uncachedInputTokens in tokenUsage: %d", usageInfo.InputTokens)
-				}
-				// cacheReadInputTokens - tokens read from cache
-				if cacheReadTokens, ok := tokenUsage["cacheReadInputTokens"].(float64); ok {
-					// Add to input tokens if we have uncached tokens, otherwise use as input
-					if usageInfo.InputTokens > 0 {
-						usageInfo.InputTokens += int64(cacheReadTokens)
-					} else {
-						usageInfo.InputTokens = int64(cacheReadTokens)
-					}
-					log.Debugf("kiro: parseEventStream found cacheReadInputTokens in tokenUsage: %d", int64(cacheReadTokens))
-				}
-				// contextUsagePercentage - can be used as fallback for input token estimation
-				if ctxPct, ok := tokenUsage["contextUsagePercentage"].(float64); ok {
-					upstreamContextPercentage = ctxPct
-					log.Debugf("kiro: parseEventStream found contextUsagePercentage in tokenUsage: %.2f%%", ctxPct)
-				}
-			}
-
-			// Fallback: check for direct fields in metadata (legacy format)
-			if usageInfo.InputTokens == 0 {
-				if inputTokens, ok := metadata["inputTokens"].(float64); ok {
-					usageInfo.InputTokens = int64(inputTokens)
-					log.Debugf("kiro: parseEventStream found inputTokens in messageMetadataEvent: %d", usageInfo.InputTokens)
-				}
-			}
-			if usageInfo.OutputTokens == 0 {
-				if outputTokens, ok := metadata["outputTokens"].(float64); ok {
-					usageInfo.OutputTokens = int64(outputTokens)
-					log.Debugf("kiro: parseEventStream found outputTokens in messageMetadataEvent: %d", usageInfo.OutputTokens)
-				}
-			}
-			if usageInfo.TotalTokens == 0 {
-				if totalTokens, ok := metadata["totalTokens"].(float64); ok {
-					usageInfo.TotalTokens = int64(totalTokens)
-					log.Debugf("kiro: parseEventStream found totalTokens in messageMetadataEvent: %d", usageInfo.TotalTokens)
-				}
-			}
-
-		case "usageEvent", "usage":
-			// Handle dedicated usage events
-			if inputTokens, ok := event["inputTokens"].(float64); ok {
-				usageInfo.InputTokens = int64(inputTokens)
-				log.Debugf("kiro: parseEventStream found inputTokens in usageEvent: %d", usageInfo.InputTokens)
-			}
-			if outputTokens, ok := event["outputTokens"].(float64); ok {
-				usageInfo.OutputTokens = int64(outputTokens)
-				log.Debugf("kiro: parseEventStream found outputTokens in usageEvent: %d", usageInfo.OutputTokens)
-			}
-			if totalTokens, ok := event["totalTokens"].(float64); ok {
-				usageInfo.TotalTokens = int64(totalTokens)
-				log.Debugf("kiro: parseEventStream found totalTokens in usageEvent: %d", usageInfo.TotalTokens)
-			}
-			// Also check nested usage object
-			if usageObj, ok := event["usage"].(map[string]any); ok {
-				if inputTokens, ok := usageObj["input_tokens"].(float64); ok {
-					usageInfo.InputTokens = int64(inputTokens)
-				} else if inputTokens, ok := usageObj["prompt_tokens"].(float64); ok {
-					usageInfo.InputTokens = int64(inputTokens)
-				}
-				if outputTokens, ok := usageObj["output_tokens"].(float64); ok {
-					usageInfo.OutputTokens = int64(outputTokens)
-				} else if outputTokens, ok := usageObj["completion_tokens"].(float64); ok {
-					usageInfo.OutputTokens = int64(outputTokens)
-				}
-				if totalTokens, ok := usageObj["total_tokens"].(float64); ok {
-					usageInfo.TotalTokens = int64(totalTokens)
-				}
-				log.Debugf("kiro: parseEventStream found usage object: input=%d, output=%d, total=%d",
-					usageInfo.InputTokens, usageInfo.OutputTokens, usageInfo.TotalTokens)
-			}
-
-		case "metricsEvent":
-			// Handle metrics events which may contain usage data
-			if metrics, ok := event["metricsEvent"].(map[string]any); ok {
-				if inputTokens, ok := metrics["inputTokens"].(float64); ok {
-					usageInfo.InputTokens = int64(inputTokens)
-				}
-				if outputTokens, ok := metrics["outputTokens"].(float64); ok {
-					usageInfo.OutputTokens = int64(outputTokens)
-				}
-				log.Debugf("kiro: parseEventStream found metricsEvent: input=%d, output=%d",
-					usageInfo.InputTokens, usageInfo.OutputTokens)
-			}
-
+		case "messageMetadataEvent", "metadataEvent", "usageEvent", "usage", "metricsEvent", "contextUsageEvent", "supplementaryWebLinksEvent":
+			// Usage was merged before dispatch.
+			continue
 		case "meteringEvent":
 			// Handle metering events from Kiro API (usage billing information)
 			// Official format: { unit: string, unitPlural: string, usage: number }
@@ -358,22 +273,6 @@ func (e *KiroExecutor) parseEventStream(body io.Reader) (string, []kiroclaude.Ki
 				}
 				if unit != "" || usageVal > 0 {
 					log.Infof("kiro: parseEventStream received meteringEvent (direct): usage=%.2f %s", usageVal, unit)
-				}
-			}
-
-		case "contextUsageEvent":
-			// Handle context usage events from Kiro API
-			// Format: {"contextUsageEvent": {"contextUsagePercentage": 0.53}}
-			if ctxUsage, ok := event["contextUsageEvent"].(map[string]any); ok {
-				if ctxPct, ok := ctxUsage["contextUsagePercentage"].(float64); ok {
-					upstreamContextPercentage = ctxPct
-					log.Debugf("kiro: parseEventStream received contextUsageEvent: %.2f%%", ctxPct*100)
-				}
-			} else {
-				// Try direct field (fallback)
-				if ctxPct, ok := event["contextUsagePercentage"].(float64); ok {
-					upstreamContextPercentage = ctxPct
-					log.Debugf("kiro: parseEventStream received contextUsagePercentage (direct): %.2f%%", ctxPct*100)
 				}
 			}
 
@@ -420,65 +319,10 @@ func (e *KiroExecutor) parseEventStream(body io.Reader) (string, []kiroclaude.Ki
 			}
 
 		default:
-			// Check for contextUsagePercentage in any event
-			if ctxPct, ok := event["contextUsagePercentage"].(float64); ok {
-				upstreamContextPercentage = ctxPct
-				log.Debugf("kiro: parseEventStream received context usage: %.2f%%", upstreamContextPercentage)
-			}
 			// Log unknown event types for debugging (to discover new event formats)
 			log.Debugf("kiro: parseEventStream unknown event type: %s, payload: %s", eventType, string(payload))
 		}
 
-		// Check for direct token fields in any event (fallback)
-		if usageInfo.InputTokens == 0 {
-			if inputTokens, ok := event["inputTokens"].(float64); ok {
-				usageInfo.InputTokens = int64(inputTokens)
-				log.Debugf("kiro: parseEventStream found direct inputTokens: %d", usageInfo.InputTokens)
-			}
-		}
-		if usageInfo.OutputTokens == 0 {
-			if outputTokens, ok := event["outputTokens"].(float64); ok {
-				usageInfo.OutputTokens = int64(outputTokens)
-				log.Debugf("kiro: parseEventStream found direct outputTokens: %d", usageInfo.OutputTokens)
-			}
-		}
-
-		// Check for usage object in any event (OpenAI format)
-		if usageInfo.InputTokens == 0 || usageInfo.OutputTokens == 0 {
-			if usageObj, ok := event["usage"].(map[string]any); ok {
-				if usageInfo.InputTokens == 0 {
-					if inputTokens, ok := usageObj["input_tokens"].(float64); ok {
-						usageInfo.InputTokens = int64(inputTokens)
-					} else if inputTokens, ok := usageObj["prompt_tokens"].(float64); ok {
-						usageInfo.InputTokens = int64(inputTokens)
-					}
-				}
-				if usageInfo.OutputTokens == 0 {
-					if outputTokens, ok := usageObj["output_tokens"].(float64); ok {
-						usageInfo.OutputTokens = int64(outputTokens)
-					} else if outputTokens, ok := usageObj["completion_tokens"].(float64); ok {
-						usageInfo.OutputTokens = int64(outputTokens)
-					}
-				}
-				if usageInfo.TotalTokens == 0 {
-					if totalTokens, ok := usageObj["total_tokens"].(float64); ok {
-						usageInfo.TotalTokens = int64(totalTokens)
-					}
-				}
-				log.Debugf("kiro: parseEventStream found usage object (fallback): input=%d, output=%d, total=%d",
-					usageInfo.InputTokens, usageInfo.OutputTokens, usageInfo.TotalTokens)
-			}
-		}
-
-		// Also check nested supplementaryWebLinksEvent
-		if usageEvent, ok := event["supplementaryWebLinksEvent"].(map[string]any); ok {
-			if inputTokens, ok := usageEvent["inputTokens"].(float64); ok {
-				usageInfo.InputTokens = int64(inputTokens)
-			}
-			if outputTokens, ok := usageEvent["outputTokens"].(float64); ok {
-				usageInfo.OutputTokens = int64(outputTokens)
-			}
-		}
 	}
 
 	// Parse embedded tool calls from content (e.g., [Called tool_name with args: {...}])
@@ -520,15 +364,10 @@ func (e *KiroExecutor) parseEventStream(body io.Reader) (string, []kiroclaude.Ki
 	// Use contextUsagePercentage to calculate more accurate input tokens
 	// Kiro model has 200k max context, contextUsagePercentage represents the percentage used
 	// Formula: input_tokens = contextUsagePercentage * 200000 / 100
-	if upstreamContextPercentage > 0 {
-		calculatedInputTokens := int64(upstreamContextPercentage * 200000 / 100)
-		if calculatedInputTokens > 0 {
-			localEstimate := usageInfo.InputTokens
-			usageInfo.InputTokens = calculatedInputTokens
-			usageInfo.TotalTokens = usageInfo.InputTokens + usageInfo.OutputTokens
-			log.Infof("kiro: parseEventStream using contextUsagePercentage (%.2f%%) to calculate input tokens: %d (local estimate was: %d)",
-				upstreamContextPercentage, calculatedInputTokens, localEstimate)
-		}
+	localEstimate := usageInfo.InputTokens
+	if calculatedInputTokens, ok := applyKiroContextUsageFallback(&usageInfo, stats.ContextPercentage, stats.HasInput); ok {
+		log.Infof("kiro: parseEventStream using contextUsagePercentage (%.2f%%) to calculate input tokens: %d (local estimate was: %d)",
+			stats.ContextPercentage, calculatedInputTokens, localEstimate)
 	}
 
 	return cleanedContent, toolUses, usageInfo, stopReason, nil
@@ -763,9 +602,9 @@ func (e *KiroExecutor) streamToChannel(ctx context.Context, body io.Reader, out 
 	var lastReportedOutputTokens int64   // Last reported output token count
 
 	// Upstream usage tracking - Kiro API returns credit usage and context percentage
-	var upstreamCreditUsage float64       // Credit usage from upstream (e.g., 1.458)
-	var upstreamContextPercentage float64 // Context usage percentage from upstream (e.g., 78.56)
-	var hasUpstreamUsage bool             // Whether we received usage from upstream
+	var upstreamCreditUsage float64 // Credit usage from upstream (e.g., 1.458)
+	var stats helps.KiroUsageState
+	var hasUpstreamUsage bool
 
 	// Translator param for maintaining tool call state across streaming events
 	// IMPORTANT: This must persist across all TranslateStream calls
@@ -976,6 +815,10 @@ func (e *KiroExecutor) streamToChannel(ctx context.Context, body io.Reader, out 
 			log.Debugf("kiro: streamToChannel found stopReason (top-level): %s", upstreamStopReason)
 		}
 
+		if stats.Observe(&totalUsage, event) {
+			hasUpstreamUsage = true
+		}
+
 		// Send message_start on first event
 		if !messageStartSent {
 			msgStart := kiroclaude.BuildClaudeMessageStartEvent(model, totalUsage.InputTokens)
@@ -1026,22 +869,6 @@ func (e *KiroExecutor) streamToChannel(ctx context.Context, body io.Reader, out 
 						hasUpstreamUsage = true
 						log.Infof("kiro: streamToChannel received meteringEvent (direct): usage=%.4f %s", usage, unit)
 					}
-				}
-			}
-
-		case "contextUsageEvent":
-			// Handle context usage events from Kiro API
-			// Format: {"contextUsageEvent": {"contextUsagePercentage": 0.53}}
-			if ctxUsage, ok := event["contextUsageEvent"].(map[string]any); ok {
-				if ctxPct, ok := ctxUsage["contextUsagePercentage"].(float64); ok {
-					upstreamContextPercentage = ctxPct
-					log.Debugf("kiro: streamToChannel received contextUsageEvent: %.2f%%", ctxPct*100)
-				}
-			} else {
-				// Try direct field (fallback)
-				if ctxPct, ok := event["contextUsagePercentage"].(float64); ok {
-					upstreamContextPercentage = ctxPct
-					log.Debugf("kiro: streamToChannel received contextUsagePercentage (direct): %.2f%%", ctxPct*100)
 				}
 			}
 
@@ -1099,51 +926,6 @@ func (e *KiroExecutor) streamToChannel(ctx context.Context, body io.Reader, out 
 					log.Debugf("kiro: received upstream credit usage: %.4f", upstreamCreditUsage)
 				}
 			}
-			// Format: {"contextUsagePercentage":78.56}
-			if ctxPct, ok := event["contextUsagePercentage"].(float64); ok {
-				upstreamContextPercentage = ctxPct
-				log.Debugf("kiro: received upstream context usage: %.2f%%", upstreamContextPercentage)
-			}
-
-			// Check for token counts in unknown events
-			if inputTokens, ok := event["inputTokens"].(float64); ok {
-				totalUsage.InputTokens = int64(inputTokens)
-				hasUpstreamUsage = true
-				log.Debugf("kiro: streamToChannel found inputTokens in event %s: %d", eventType, totalUsage.InputTokens)
-			}
-			if outputTokens, ok := event["outputTokens"].(float64); ok {
-				totalUsage.OutputTokens = int64(outputTokens)
-				hasUpstreamUsage = true
-				log.Debugf("kiro: streamToChannel found outputTokens in event %s: %d", eventType, totalUsage.OutputTokens)
-			}
-			if totalTokens, ok := event["totalTokens"].(float64); ok {
-				totalUsage.TotalTokens = int64(totalTokens)
-				log.Debugf("kiro: streamToChannel found totalTokens in event %s: %d", eventType, totalUsage.TotalTokens)
-			}
-
-			// Check for usage object in unknown events (OpenAI/Claude format)
-			if usageObj, ok := event["usage"].(map[string]any); ok {
-				if inputTokens, ok := usageObj["input_tokens"].(float64); ok {
-					totalUsage.InputTokens = int64(inputTokens)
-					hasUpstreamUsage = true
-				} else if inputTokens, ok := usageObj["prompt_tokens"].(float64); ok {
-					totalUsage.InputTokens = int64(inputTokens)
-					hasUpstreamUsage = true
-				}
-				if outputTokens, ok := usageObj["output_tokens"].(float64); ok {
-					totalUsage.OutputTokens = int64(outputTokens)
-					hasUpstreamUsage = true
-				} else if outputTokens, ok := usageObj["completion_tokens"].(float64); ok {
-					totalUsage.OutputTokens = int64(outputTokens)
-					hasUpstreamUsage = true
-				}
-				if totalTokens, ok := usageObj["total_tokens"].(float64); ok {
-					totalUsage.TotalTokens = int64(totalTokens)
-				}
-				log.Debugf("kiro: streamToChannel found usage object in event %s: input=%d, output=%d, total=%d",
-					eventType, totalUsage.InputTokens, totalUsage.OutputTokens, totalUsage.TotalTokens)
-			}
-
 			// Log unknown event types for debugging (to discover new event formats)
 			if eventType != "" {
 				log.Debugf("kiro: streamToChannel unknown event type: %s, payload: %s", eventType, string(payload))
@@ -1617,181 +1399,9 @@ func (e *KiroExecutor) streamToChannel(ctx context.Context, body io.Reader, out 
 				}
 			}
 
-		case "supplementaryWebLinksEvent":
-			if inputTokens, ok := event["inputTokens"].(float64); ok {
-				totalUsage.InputTokens = int64(inputTokens)
-			}
-			if outputTokens, ok := event["outputTokens"].(float64); ok {
-				totalUsage.OutputTokens = int64(outputTokens)
-			}
-
-		case "messageMetadataEvent", "metadataEvent":
-			// Handle message metadata events which contain token counts
-			// Official format: { tokenUsage: { outputTokens, totalTokens, uncachedInputTokens, cacheReadInputTokens, cacheWriteInputTokens, contextUsagePercentage } }
-			var metadata map[string]any
-			if m, ok := event["messageMetadataEvent"].(map[string]any); ok {
-				metadata = m
-			} else if m, ok := event["metadataEvent"].(map[string]any); ok {
-				metadata = m
-			} else {
-				metadata = event // event itself might be the metadata
-			}
-
-			// Check for nested tokenUsage object (official format)
-			if tokenUsage, ok := metadata["tokenUsage"].(map[string]any); ok {
-				// outputTokens - precise output token count
-				if outputTokens, ok := tokenUsage["outputTokens"].(float64); ok {
-					totalUsage.OutputTokens = int64(outputTokens)
-					hasUpstreamUsage = true
-					log.Infof("kiro: streamToChannel found precise outputTokens in tokenUsage: %d", totalUsage.OutputTokens)
-				}
-				// totalTokens - precise total token count
-				if totalTokens, ok := tokenUsage["totalTokens"].(float64); ok {
-					totalUsage.TotalTokens = int64(totalTokens)
-					log.Infof("kiro: streamToChannel found precise totalTokens in tokenUsage: %d", totalUsage.TotalTokens)
-				}
-				// uncachedInputTokens - input tokens not from cache
-				if uncachedInputTokens, ok := tokenUsage["uncachedInputTokens"].(float64); ok {
-					totalUsage.InputTokens = int64(uncachedInputTokens)
-					hasUpstreamUsage = true
-					log.Infof("kiro: streamToChannel found uncachedInputTokens in tokenUsage: %d", totalUsage.InputTokens)
-				}
-				// cacheReadInputTokens - tokens read from cache
-				if cacheReadTokens, ok := tokenUsage["cacheReadInputTokens"].(float64); ok {
-					// Add to input tokens if we have uncached tokens, otherwise use as input
-					if totalUsage.InputTokens > 0 {
-						totalUsage.InputTokens += int64(cacheReadTokens)
-					} else {
-						totalUsage.InputTokens = int64(cacheReadTokens)
-					}
-					hasUpstreamUsage = true
-					log.Debugf("kiro: streamToChannel found cacheReadInputTokens in tokenUsage: %d", int64(cacheReadTokens))
-				}
-				// contextUsagePercentage - can be used as fallback for input token estimation
-				if ctxPct, ok := tokenUsage["contextUsagePercentage"].(float64); ok {
-					upstreamContextPercentage = ctxPct
-					log.Debugf("kiro: streamToChannel found contextUsagePercentage in tokenUsage: %.2f%%", ctxPct)
-				}
-			}
-
-			// Fallback: check for direct fields in metadata (legacy format)
-			if totalUsage.InputTokens == 0 {
-				if inputTokens, ok := metadata["inputTokens"].(float64); ok {
-					totalUsage.InputTokens = int64(inputTokens)
-					hasUpstreamUsage = true
-					log.Debugf("kiro: streamToChannel found inputTokens in messageMetadataEvent: %d", totalUsage.InputTokens)
-				}
-			}
-			if totalUsage.OutputTokens == 0 {
-				if outputTokens, ok := metadata["outputTokens"].(float64); ok {
-					totalUsage.OutputTokens = int64(outputTokens)
-					hasUpstreamUsage = true
-					log.Debugf("kiro: streamToChannel found outputTokens in messageMetadataEvent: %d", totalUsage.OutputTokens)
-				}
-			}
-			if totalUsage.TotalTokens == 0 {
-				if totalTokens, ok := metadata["totalTokens"].(float64); ok {
-					totalUsage.TotalTokens = int64(totalTokens)
-					log.Debugf("kiro: streamToChannel found totalTokens in messageMetadataEvent: %d", totalUsage.TotalTokens)
-				}
-			}
-
-		case "usageEvent", "usage":
-			// Handle dedicated usage events
-			if inputTokens, ok := event["inputTokens"].(float64); ok {
-				totalUsage.InputTokens = int64(inputTokens)
-				log.Debugf("kiro: streamToChannel found inputTokens in usageEvent: %d", totalUsage.InputTokens)
-			}
-			if outputTokens, ok := event["outputTokens"].(float64); ok {
-				totalUsage.OutputTokens = int64(outputTokens)
-				log.Debugf("kiro: streamToChannel found outputTokens in usageEvent: %d", totalUsage.OutputTokens)
-			}
-			if totalTokens, ok := event["totalTokens"].(float64); ok {
-				totalUsage.TotalTokens = int64(totalTokens)
-				log.Debugf("kiro: streamToChannel found totalTokens in usageEvent: %d", totalUsage.TotalTokens)
-			}
-			// Also check nested usage object
-			if usageObj, ok := event["usage"].(map[string]any); ok {
-				if inputTokens, ok := usageObj["input_tokens"].(float64); ok {
-					totalUsage.InputTokens = int64(inputTokens)
-				} else if inputTokens, ok := usageObj["prompt_tokens"].(float64); ok {
-					totalUsage.InputTokens = int64(inputTokens)
-				}
-				if outputTokens, ok := usageObj["output_tokens"].(float64); ok {
-					totalUsage.OutputTokens = int64(outputTokens)
-				} else if outputTokens, ok := usageObj["completion_tokens"].(float64); ok {
-					totalUsage.OutputTokens = int64(outputTokens)
-				}
-				if totalTokens, ok := usageObj["total_tokens"].(float64); ok {
-					totalUsage.TotalTokens = int64(totalTokens)
-				}
-				log.Debugf("kiro: streamToChannel found usage object: input=%d, output=%d, total=%d",
-					totalUsage.InputTokens, totalUsage.OutputTokens, totalUsage.TotalTokens)
-			}
-
-		case "metricsEvent":
-			// Handle metrics events which may contain usage data
-			if metrics, ok := event["metricsEvent"].(map[string]any); ok {
-				if inputTokens, ok := metrics["inputTokens"].(float64); ok {
-					totalUsage.InputTokens = int64(inputTokens)
-				}
-				if outputTokens, ok := metrics["outputTokens"].(float64); ok {
-					totalUsage.OutputTokens = int64(outputTokens)
-				}
-				log.Debugf("kiro: streamToChannel found metricsEvent: input=%d, output=%d",
-					totalUsage.InputTokens, totalUsage.OutputTokens)
-			}
-		}
-
-		// Check nested usage event
-		if usageEvent, ok := event["supplementaryWebLinksEvent"].(map[string]any); ok {
-			if inputTokens, ok := usageEvent["inputTokens"].(float64); ok {
-				totalUsage.InputTokens = int64(inputTokens)
-			}
-			if outputTokens, ok := usageEvent["outputTokens"].(float64); ok {
-				totalUsage.OutputTokens = int64(outputTokens)
-			}
-		}
-
-		// Check for direct token fields in any event (fallback)
-		if totalUsage.InputTokens == 0 {
-			if inputTokens, ok := event["inputTokens"].(float64); ok {
-				totalUsage.InputTokens = int64(inputTokens)
-				log.Debugf("kiro: streamToChannel found direct inputTokens: %d", totalUsage.InputTokens)
-			}
-		}
-		if totalUsage.OutputTokens == 0 {
-			if outputTokens, ok := event["outputTokens"].(float64); ok {
-				totalUsage.OutputTokens = int64(outputTokens)
-				log.Debugf("kiro: streamToChannel found direct outputTokens: %d", totalUsage.OutputTokens)
-			}
-		}
-
-		// Check for usage object in any event (OpenAI format)
-		if totalUsage.InputTokens == 0 || totalUsage.OutputTokens == 0 {
-			if usageObj, ok := event["usage"].(map[string]any); ok {
-				if totalUsage.InputTokens == 0 {
-					if inputTokens, ok := usageObj["input_tokens"].(float64); ok {
-						totalUsage.InputTokens = int64(inputTokens)
-					} else if inputTokens, ok := usageObj["prompt_tokens"].(float64); ok {
-						totalUsage.InputTokens = int64(inputTokens)
-					}
-				}
-				if totalUsage.OutputTokens == 0 {
-					if outputTokens, ok := usageObj["output_tokens"].(float64); ok {
-						totalUsage.OutputTokens = int64(outputTokens)
-					} else if outputTokens, ok := usageObj["completion_tokens"].(float64); ok {
-						totalUsage.OutputTokens = int64(outputTokens)
-					}
-				}
-				if totalUsage.TotalTokens == 0 {
-					if totalTokens, ok := usageObj["total_tokens"].(float64); ok {
-						totalUsage.TotalTokens = int64(totalTokens)
-					}
-				}
-				log.Debugf("kiro: streamToChannel found usage object (fallback): input=%d, output=%d, total=%d",
-					totalUsage.InputTokens, totalUsage.OutputTokens, totalUsage.TotalTokens)
-			}
+		case "supplementaryWebLinksEvent", "messageMetadataEvent", "metadataEvent", "usageEvent", "usage", "metricsEvent", "contextUsageEvent":
+			// Usage was merged before dispatch.
+			continue
 		}
 	}
 
@@ -1831,7 +1441,7 @@ func (e *KiroExecutor) streamToChannel(ctx context.Context, body io.Reader, out 
 
 	// Streaming token calculation - calculate output tokens from accumulated content
 	// Only use local estimation if server didn't provide usage (server-side usage takes priority)
-	if totalUsage.OutputTokens == 0 && accumulatedContent.Len() > 0 {
+	if !stats.HasOutput && totalUsage.OutputTokens == 0 && accumulatedContent.Len() > 0 {
 		// Try to use tiktoken for accurate counting
 		if enc, err := helps.TokenizerForModel(model); err == nil {
 			if tokenCount, countErr := enc.Count(accumulatedContent.String()); countErr == nil {
@@ -1853,7 +1463,7 @@ func (e *KiroExecutor) streamToChannel(ctx context.Context, body io.Reader, out 
 			}
 			log.Debugf("kiro: streamToChannel estimated output tokens from chars: %d (content len: %d)", totalUsage.OutputTokens, accumulatedContent.Len())
 		}
-	} else if totalUsage.OutputTokens == 0 && outputLen > 0 {
+	} else if !stats.HasOutput && totalUsage.OutputTokens == 0 && outputLen > 0 {
 		// Legacy fallback using outputLen
 		totalUsage.OutputTokens = int64(outputLen / 4)
 		if totalUsage.OutputTokens == 0 {
@@ -1865,27 +1475,18 @@ func (e *KiroExecutor) streamToChannel(ctx context.Context, body io.Reader, out 
 	// Kiro model has 200k max context, contextUsagePercentage represents the percentage used
 	// Formula: input_tokens = contextUsagePercentage * 200000 / 100
 	// Note: The effective input context is ~170k (200k - 30k reserved for output)
-	if upstreamContextPercentage > 0 {
-		// Calculate input tokens from context percentage
-		// Using 200k as the base since that's what Kiro reports against
-		calculatedInputTokens := int64(upstreamContextPercentage * 200000 / 100)
-
-		// Only use calculated value if it's significantly different from local estimate
-		// This provides more accurate token counts based on upstream data
-		if calculatedInputTokens > 0 {
-			localEstimate := totalUsage.InputTokens
-			totalUsage.InputTokens = calculatedInputTokens
-			log.Debugf("kiro: using contextUsagePercentage (%.2f%%) to calculate input tokens: %d (local estimate was: %d)",
-				upstreamContextPercentage, calculatedInputTokens, localEstimate)
-		}
+	localEstimate := totalUsage.InputTokens
+	if calculatedInputTokens, ok := applyKiroContextUsageFallback(&totalUsage, stats.ContextPercentage, stats.HasInput); ok {
+		log.Debugf("kiro: using contextUsagePercentage (%.2f%%) to calculate input tokens: %d (local estimate was: %d)",
+			stats.ContextPercentage, calculatedInputTokens, localEstimate)
 	}
 
-	totalUsage.TotalTokens = totalUsage.InputTokens + totalUsage.OutputTokens
+	finalizeKiroUsageTotal(&totalUsage)
 
 	// Log upstream usage information if received
 	if hasUpstreamUsage {
 		log.Debugf("kiro: upstream usage - credits: %.4f, context: %.2f%%, final tokens - input: %d, output: %d, total: %d",
-			upstreamCreditUsage, upstreamContextPercentage,
+			upstreamCreditUsage, stats.ContextPercentage,
 			totalUsage.InputTokens, totalUsage.OutputTokens, totalUsage.TotalTokens)
 	}
 

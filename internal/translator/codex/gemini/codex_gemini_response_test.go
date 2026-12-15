@@ -257,3 +257,58 @@ func TestConvertCodexResponseToGeminiNonStream_MultiSummaryRoundTrip(t *testing.
 		t.Fatalf("round-trip summaries = %s, want [step A, step B]", reasoning.Get("summary").Raw)
 	}
 }
+
+func TestSetGeminiUsageMetadataFromCodexUsage(t *testing.T) {
+	baseTemplate := []byte(`{"usageMetadata":{"trafficType":"PROVISIONED_THROUGHPUT"}}`)
+
+	// Full usage with cached and reasoning tokens.
+	fullUsage := gjson.Parse(`{
+		"input_tokens": 1200,
+		"output_tokens": 500,
+		"total_tokens": 1700,
+		"input_tokens_details": {"cached_tokens": 800},
+		"output_tokens_details": {"reasoning_tokens": 300}
+	}`)
+	gotFull := setGeminiUsageMetadataFromCodexUsage(append([]byte(nil), baseTemplate...), fullUsage)
+	if v := gjson.GetBytes(gotFull, "usageMetadata.promptTokenCount").Int(); v != 1200 {
+		t.Fatalf("promptTokenCount = %d, want 1200", v)
+	}
+	if v := gjson.GetBytes(gotFull, "usageMetadata.cachedContentTokenCount").Int(); v != 800 {
+		t.Fatalf("cachedContentTokenCount = %d, want 800", v)
+	}
+	if v := gjson.GetBytes(gotFull, "usageMetadata.thoughtsTokenCount").Int(); v != 300 {
+		t.Fatalf("thoughtsTokenCount = %d, want 300", v)
+	}
+	if v := gjson.GetBytes(gotFull, "usageMetadata.candidatesTokenCount").Int(); v != 200 {
+		t.Fatalf("candidatesTokenCount = %d, want 200 (output - reasoning)", v)
+	}
+	if v := gjson.GetBytes(gotFull, "usageMetadata.totalTokenCount").Int(); v != 1700 {
+		t.Fatalf("totalTokenCount = %d, want 1700", v)
+	}
+
+	// Missing total_tokens and reasoning_tokens > output_tokens clamps candidates to 0 and computes total.
+	clampedUsage := gjson.Parse(`{
+		"input_tokens": 100,
+		"output_tokens": 20,
+		"output_tokens_details": {"reasoning_tokens": 50}
+	}`)
+	gotClamped := setGeminiUsageMetadataFromCodexUsage(append([]byte(nil), baseTemplate...), clampedUsage)
+	if v := gjson.GetBytes(gotClamped, "usageMetadata.candidatesTokenCount").Int(); v != 0 {
+		t.Fatalf("clamped candidatesTokenCount = %d, want 0", v)
+	}
+	if v := gjson.GetBytes(gotClamped, "usageMetadata.thoughtsTokenCount").Int(); v != 50 {
+		t.Fatalf("clamped thoughtsTokenCount = %d, want 50", v)
+	}
+	if v := gjson.GetBytes(gotClamped, "usageMetadata.totalTokenCount").Int(); v != 150 {
+		t.Fatalf("clamped totalTokenCount = %d, want 150", v)
+	}
+	if gjson.GetBytes(gotClamped, "usageMetadata.cachedContentTokenCount").Exists() {
+		t.Fatalf("cachedContentTokenCount should be omitted when 0")
+	}
+
+	// Missing usage leaves template unchanged.
+	gotMissing := setGeminiUsageMetadataFromCodexUsage(append([]byte(nil), baseTemplate...), gjson.Result{})
+	if string(gotMissing) != string(baseTemplate) {
+		t.Fatalf("missing usage mutated template: %s", string(gotMissing))
+	}
+}

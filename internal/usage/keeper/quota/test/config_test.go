@@ -10,8 +10,8 @@ import (
 func TestDefaultProviderConfigsContainsSevenAPICallTemplates(t *testing.T) {
 	configs := quota.DefaultProviderConfigs()
 	templates := configs.APICallTemplates()
-	if len(templates) != 11 {
-		t.Fatalf("expected 11 api-call templates, got %d", len(templates))
+	if len(templates) != 13 {
+		t.Fatalf("expected 13 api-call templates, got %d", len(templates))
 	}
 	if len(configs.Antigravity) != 3 {
 		t.Fatalf("expected 3 antigravity api-call templates, got %d", len(configs.Antigravity))
@@ -44,6 +44,12 @@ func TestDefaultProviderConfigsContainsSevenAPICallTemplates(t *testing.T) {
 	if configs.Qoder.Method != "GET" || configs.Qoder.URL != "https://openapi.qoder.sh/api/v2/quota/usage" {
 		t.Fatalf("unexpected qoder config: %+v", configs.Qoder)
 	}
+	if configs.Qwenwork.Method != "GET" || configs.Qwenwork.URL != "https://gateway.qwenwork.cn/api/v1/adapter/user/account-context?include=user,plan,quota" {
+		t.Fatalf("unexpected qwenwork config: %+v", configs.Qwenwork)
+	}
+	if configs.QwenworkWallets.Method != "GET" || configs.QwenworkWallets.URL != "https://gateway.qwenwork.cn/api/v1/adapter/user/wallets" {
+		t.Fatalf("unexpected qwenwork wallets config: %+v", configs.QwenworkWallets)
+	}
 
 	if configs.Antigravity[0].Headers["Authorization"] != "Bearer $TOKEN$" || configs.Antigravity[0].Headers["Content-Type"] != "application/json" || configs.Antigravity[0].Headers["User-Agent"] != "antigravity/1.11.5 windows/amd64" {
 		t.Fatalf("unexpected antigravity headers: %+v", configs.Antigravity[0].Headers)
@@ -69,5 +75,11 @@ func TestDefaultProviderConfigsContainsSevenAPICallTemplates(t *testing.T) {
 	wantQoderUA := "qoder/" + qoderauth.CosyVersion
 	if configs.Qoder.Headers["Authorization"] != "Bearer $TOKEN$" || configs.Qoder.Headers["Accept"] != "application/json" || configs.Qoder.Headers["User-Agent"] != wantQoderUA {
 		t.Fatalf("unexpected qoder headers: %+v, want User-Agent %q", configs.Qoder.Headers, wantQoderUA)
+	}
+	if configs.Qwenwork.Headers["Authorization"] != "Bearer $TOKEN$" || configs.Qwenwork.Headers["Accept"] != "application/json" {
+		t.Fatalf("unexpected qwenwork headers: %+v", configs.Qwenwork.Headers)
+	}
+	if configs.QwenworkWallets.Headers["Authorization"] != "Bearer $TOKEN$" || configs.QwenworkWallets.Headers["Accept"] != "application/json" {
+		t.Fatalf("unexpected qwenwork wallets headers: %+v", configs.QwenworkWallets.Headers)
 	}
 }

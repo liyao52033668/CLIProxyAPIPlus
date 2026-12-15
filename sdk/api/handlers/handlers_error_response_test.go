@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -8,10 +9,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v7/sdk/config"
 )
 
@@ -198,5 +201,80 @@ func TestBuildErrorResponseBodyWithError_RequestTimeoutIsServerError(t *testing.
 	}
 	if payload.Error.Message != "upstream request timeout" {
 		t.Fatalf("message = %q, want upstream request timeout", payload.Error.Message)
+	}
+}
+
+func TestBuildErrorResponseBodyWithError_Devin403ContentPolicyUsesUnauthorizedClient(t *testing.T) {
+	const devinMsg = "devin upstream error (permission_denied): prompt blocked by our content policy"
+
+	devinBody := BuildErrorResponseBodyWithError(http.StatusForbidden, devinMsg, errors.New(devinMsg))
+	var devinPayload struct {
+		Error struct {
+			Type string `json:"type"`
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(devinBody, &devinPayload); err != nil {
+		t.Fatalf("unmarshal devin error body: %v", err)
+	}
+	if devinPayload.Error.Type != "permission_error" || devinPayload.Error.Code != "unauthorized_client" {
+		t.Fatalf("devin 403 = %+v, want permission_error/unauthorized_client", devinPayload.Error)
+	}
+
+	regularBody := BuildErrorResponseBodyWithError(http.StatusForbidden, "quota exceeded", errors.New("quota exceeded"))
+	var regularPayload struct {
+		Error struct {
+			Type string `json:"type"`
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(regularBody, &regularPayload); err != nil {
+		t.Fatalf("unmarshal regular 403 body: %v", err)
+	}
+	if regularPayload.Error.Code != "insufficient_quota" {
+		t.Fatalf("regular 403 code = %q, want insufficient_quota", regularPayload.Error.Code)
+	}
+}
+
+func TestEnrichAuthSelectionError_AppendsBlockingSummary(t *testing.T) {
+	now := time.Now()
+	auths := []*coreauth.Auth{
+		{
+			ID:       "a-overload",
+			Provider: "claude",
+			ModelStates: map[string]*coreauth.ModelState{
+				"claude-opus-4-6": {
+					Unavailable:    true,
+					NextRetryAfter: now.Add(2 * time.Minute),
+					LastError:      &coreauth.Error{HTTPStatus: http.StatusServiceUnavailable, Message: "overloaded"},
+				},
+			},
+		},
+		{
+			ID:       "a-cooldown",
+			Provider: "claude",
+			ModelStates: map[string]*coreauth.ModelState{
+				"claude-opus-4-6": {
+					Unavailable:    true,
+					NextRetryAfter: now.Add(5 * time.Minute),
+					Quota:          coreauth.QuotaState{Exceeded: true, NextRecoverAt: now.Add(5 * time.Minute)},
+				},
+			},
+		},
+	}
+
+	selector := &coreauth.RoundRobinSelector{}
+	_, pickErr := selector.Pick(context.Background(), "claude", "claude-opus-4-6(high)", cliproxyexecutor.Options{}, auths)
+	if pickErr == nil {
+		t.Fatal("expected Pick to fail when all candidates are blocked")
+	}
+
+	enriched := enrichAuthSelectionError(pickErr, []string{"claude"}, "claude-opus-4-6(high)")
+	var authErr *coreauth.Error
+	if !errors.As(enriched, &authErr) || authErr == nil {
+		t.Fatalf("expected *coreauth.Error, got %T", enriched)
+	}
+	if !strings.Contains(authErr.Message, "; blocked: temporary overload (1), quota cooldown (1)") {
+		t.Fatalf("enriched message missing blocking summary: %q", authErr.Message)
 	}
 }

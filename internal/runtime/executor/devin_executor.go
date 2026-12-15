@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	devinauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/devin"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
@@ -796,7 +797,12 @@ func (e *DevinExecutor) streamDevinFrames(
 				log.Warnf("devin executor: trailer error (%d): %v", code, errTrailer)
 				helps.RecordAPIResponseError(ctx, e.cfg, errTrailer)
 				failedEvent, _ := sjson.SetBytes([]byte(`{"event_type":"response.failed","error":{"message":"","code":""}}`), "error.message", errTrailer.Error())
-				failedEvent, _ = sjson.SetBytes(failedEvent, "error.code", fmt.Sprintf("%d", code))
+				if clienterror.IsDevinContentPolicyError(code, errTrailer) {
+					failedEvent, _ = sjson.SetBytes(failedEvent, "error.code", "unauthorized_client")
+					failedEvent, _ = sjson.SetBytes(failedEvent, "error.type", "permission_error")
+				} else {
+					failedEvent, _ = sjson.SetBytes(failedEvent, "error.code", fmt.Sprintf("%d", code))
+				}
 				_ = emitInteractionsEvent(failedEvent)
 				emitStreamError(statusErr{code: code, msg: errTrailer.Error()})
 				return
@@ -2523,11 +2529,51 @@ func newDevinStatusError(code int, headers http.Header, body []byte) statusErr {
 	return newDevinStatusErrorForAuth(code, headers, body, nil)
 }
 
+// formatDevinDirectContentPolicyError normalizes a direct HTTP 403 content-policy
+// rejection from Devin into the canonical Devin upstream error text so downstream
+// handlers consistently map it to HTTP 403 with code "unauthorized_client".
+func formatDevinDirectContentPolicyError(body []byte) (string, bool) {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return "", false
+	}
+	if json.Valid([]byte(trimmed)) {
+		root := gjson.Parse(trimmed)
+		if root.IsObject() {
+			errObj := root
+			if nested := root.Get("error"); nested.IsObject() {
+				errObj = nested
+			}
+			errCode := strings.TrimSpace(errObj.Get("code").String())
+			errMsg := strings.TrimSpace(errObj.Get("message").String())
+			if strings.EqualFold(errCode, "permission_denied") &&
+				strings.Contains(strings.ToLower(errMsg), "blocked by our content policy") {
+				return fmt.Sprintf("devin upstream error (%s): %s", errCode, errMsg), true
+			}
+		}
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.Contains(lower, "permission_denied") || !strings.Contains(lower, "blocked by our content policy") {
+		return "", false
+	}
+	if clienterror.IsDevinContentPolicyText(trimmed) {
+		return trimmed, true
+	}
+	return fmt.Sprintf("devin upstream error (permission_denied): %s", trimmed), true
+}
+
 // newDevinStatusErrorForAuth builds the scheduling view of a direct HTTP
 // (non-trailer) upstream failure. Daily/weekly quota exhaustion becomes
 // credential-scoped and, when auth is known, retries at the observed reset.
 func newDevinStatusErrorForAuth(code int, headers http.Header, body []byte, auth *cliproxyauth.Auth) statusErr {
-	err := statusErr{code: code, msg: string(body)}
+	msg := string(body)
+	if code == http.StatusForbidden {
+		if formatted, ok := formatDevinDirectContentPolicyError(body); ok {
+			msg = formatted
+		}
+	}
+	err := statusErr{code: code, msg: msg}
 	if code == http.StatusTooManyRequests && headers != nil {
 		if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
 			if seconds, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && seconds >= 0 {

@@ -328,6 +328,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	// Normalize TTL values to prevent ordering violations under prompt-caching-scope-2026-01-05.
 	// A 1h-TTL block must not appear after a 5m-TTL block in evaluation order (tools→system→messages).
 	body = normalizeCacheControlTTL(body)
+	body = normalizeCacheControlScope(body)
 
 	// Extract betas from body and convert to header
 	var extraBetas []string
@@ -351,14 +352,16 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	headers = tmpReq.Header
 
 	_, data, respHeaders, errDo := helps.DoJSON(ctx, e.cfg, helps.UpstreamRequest{
-		Provider: e.upstreamRequestLogProvider(),
-		Auth:     auth,
-		Method:   http.MethodPost,
-		URL:      url,
-		Headers:  headers,
-		Body:     bodyForUpstream,
-		Client:   helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0),
-		Decode:   decodeResponseBody,
+		Provider:                e.upstreamRequestLogProvider(),
+		Auth:                    auth,
+		Method:                  http.MethodPost,
+		URL:                     url,
+		Headers:                 headers,
+		Body:                    bodyForUpstream,
+		Client:                  helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0),
+		Decode:                  decodeResponseBody,
+		Compress:                helps.CompressClaudeRequest,
+		ShouldRetryUncompressed: helps.ClaudeRejectedRequestEncodingBody,
 	})
 	if errDo != nil {
 		return resp, classifyClaudeUpstreamError(errDo, respHeaders, e.modelLevelCooling())
@@ -479,6 +482,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 	// Normalize TTL values to prevent ordering violations under prompt-caching-scope-2026-01-05.
 	body = normalizeCacheControlTTL(body)
+	body = normalizeCacheControlScope(body)
 
 	// Extract betas from body and convert to header
 	var extraBetas []string
@@ -501,14 +505,16 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	headers = tmpReq.Header
 
 	httpResp, errDo := helps.DoStream(ctx, e.cfg, helps.UpstreamRequest{
-		Provider: e.upstreamRequestLogProvider(),
-		Auth:     auth,
-		Method:   http.MethodPost,
-		URL:      url,
-		Headers:  headers,
-		Body:     bodyForUpstream,
-		Client:   helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0),
-		Decode:   decodeResponseBody,
+		Provider:                e.upstreamRequestLogProvider(),
+		Auth:                    auth,
+		Method:                  http.MethodPost,
+		URL:                     url,
+		Headers:                 headers,
+		Body:                    bodyForUpstream,
+		Client:                  helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0),
+		Decode:                  decodeResponseBody,
+		Compress:                helps.CompressClaudeRequest,
+		ShouldRetryUncompressed: helps.ClaudeRejectedRequestEncodingBody,
 	})
 	if errDo != nil {
 		return nil, toStatusErr(errDo)
@@ -769,6 +775,7 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	// Keep count_tokens requests compatible with Anthropic cache-control constraints too.
 	body = enforceCacheControlLimit(body, 4)
 	body = normalizeCacheControlTTL(body)
+	body = normalizeCacheControlScope(body)
 
 	// Extract betas from body and convert to header (for count_tokens too)
 	var extraBetas []string
@@ -784,14 +791,16 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	headers = tmpReq.Header
 
 	_, data, respHeaders, errDo := helps.DoJSON(ctx, e.cfg, helps.UpstreamRequest{
-		Provider: e.upstreamRequestLogProvider(),
-		Auth:     auth,
-		Method:   http.MethodPost,
-		URL:      url,
-		Headers:  headers,
-		Body:     body,
-		Client:   helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0),
-		Decode:   decodeResponseBody,
+		Provider:                e.upstreamRequestLogProvider(),
+		Auth:                    auth,
+		Method:                  http.MethodPost,
+		URL:                     url,
+		Headers:                 headers,
+		Body:                    body,
+		Client:                  helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0),
+		Decode:                  decodeResponseBody,
+		Compress:                helps.CompressClaudeRequest,
+		ShouldRetryUncompressed: helps.ClaudeRejectedRequestEncodingBody,
 	})
 	if errDo != nil {
 		return cliproxyexecutor.Response{}, toStatusErr(errDo)
@@ -2200,11 +2209,18 @@ func applyCloaking(ctx context.Context, cfg *config.Config, auth *cliproxyauth.A
 	}
 
 	// Skip system instructions for claude-3-5-haiku models
+	entrypoint := parseEntrypointFromUA(clientUserAgent)
 	if !strings.HasPrefix(model, "claude-3-5-haiku") {
 		billingVersion := helps.DefaultClaudeVersion(cfg)
-		entrypoint := parseEntrypointFromUA(clientUserAgent)
 		workload := getWorkloadFromContext(ctx)
 		payload = checkSystemInstructionsWithSigningMode(payload, strictMode, useCCHSigning, oauthToken, billingVersion, entrypoint, workload)
+	}
+
+	// Native Claude Code sdk-cli requests always carry a tools array. Emit an
+	// explicit empty array when the caller omitted tools so cloaked sdk-cli
+	// requests match the native wire shape.
+	if strings.EqualFold(entrypoint, "sdk-cli") && !gjson.GetBytes(payload, "tools").Exists() {
+		payload, _ = sjson.SetRawBytes(payload, "tools", []byte("[]"))
 	}
 
 	// Inject fake user ID
@@ -2347,6 +2363,79 @@ func normalizeCacheControlTTL(payload []byte) []byte {
 		}
 		ttlPath := path + ".cache_control.ttl"
 		updated, errDel := sjson.DeleteBytes(payload, ttlPath)
+		if errDel != nil {
+			return
+		}
+		payload = updated
+		modified = true
+	}
+
+	tools := gjson.GetBytes(payload, "tools")
+	if tools.IsArray() {
+		tools.ForEach(func(idx, item gjson.Result) bool {
+			processBlock(fmt.Sprintf("tools.%d", int(idx.Int())), item)
+			return true
+		})
+	}
+
+	system := gjson.GetBytes(payload, "system")
+	if system.IsArray() {
+		system.ForEach(func(idx, item gjson.Result) bool {
+			processBlock(fmt.Sprintf("system.%d", int(idx.Int())), item)
+			return true
+		})
+	}
+
+	messages := gjson.GetBytes(payload, "messages")
+	if messages.IsArray() {
+		messages.ForEach(func(msgIdx, msg gjson.Result) bool {
+			content := msg.Get("content")
+			if !content.IsArray() {
+				return true
+			}
+			content.ForEach(func(itemIdx, item gjson.Result) bool {
+				processBlock(fmt.Sprintf("messages.%d.content.%d", int(msgIdx.Int()), int(itemIdx.Int())), item)
+				return true
+			})
+			return true
+		})
+	}
+
+	if !modified {
+		return original
+	}
+	return payload
+}
+
+// normalizeCacheControlScope enforces Anthropic's global cache scope rule:
+// cache_control.scope "global" is valid only when every earlier breakpoint in
+// evaluation order (tools → system → messages) is also global. Cloaking puts
+// its own unscoped breakpoint on the Claude Code identity block and then moves
+// the caller's system blocks after it, so a caller's global scope would be
+// rejected with a 400. Once a non-global breakpoint is seen, later global
+// blocks drop the scope and fall back to the default (organization) scope.
+func normalizeCacheControlScope(payload []byte) []byte {
+	if len(payload) == 0 || !gjson.ValidBytes(payload) {
+		return payload
+	}
+
+	original := payload
+	seenNarrower := false
+	modified := false
+
+	processBlock := func(path string, obj gjson.Result) {
+		cc := obj.Get("cache_control")
+		if !isValidClaudeCacheControl(cc) {
+			return
+		}
+		if cc.Get("scope").String() != "global" {
+			seenNarrower = true
+			return
+		}
+		if !seenNarrower {
+			return
+		}
+		updated, errDel := sjson.DeleteBytes(payload, path+".cache_control.scope")
 		if errDel != nil {
 			return
 		}

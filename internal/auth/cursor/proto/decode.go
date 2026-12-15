@@ -90,15 +90,34 @@ type DecodedServerMessage struct {
 	CheckpointData []byte
 }
 
-// DecodeAgentServerMessage parses an AgentServerMessage and returns
-// a structured representation of the first meaningful message found.
-func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
-	msg := &DecodedServerMessage{Type: ServerMsgUnknown}
+// isReplyRequiredType reports whether the decoded message type carries a
+// server request that must receive an inline client reply.
+func isReplyRequiredType(t ServerMessageType) bool {
+	switch t {
+	case ServerMsgKvGetBlob, ServerMsgKvSetBlob,
+		ServerMsgExecRequestCtx, ServerMsgExecMcpArgs,
+		ServerMsgExecShellArgs, ServerMsgExecReadArgs, ServerMsgExecWriteArgs,
+		ServerMsgExecDeleteArgs, ServerMsgExecLsArgs, ServerMsgExecGrepArgs,
+		ServerMsgExecFetchArgs, ServerMsgExecDiagnostics, ServerMsgExecShellStream,
+		ServerMsgExecBgShellSpawn, ServerMsgExecWriteShellStdin, ServerMsgExecOther,
+		ServerMsgInteractionQuery:
+		return true
+	}
+	return false
+}
+
+// DecodeAgentServerMessages parses an AgentServerMessage and returns every
+// meaningful submessage packed into the frame. Any ServerMsgTurnEnded is placed
+// last so callers service co-packed reply-required requests, deltas, and
+// checkpoints before terminating the turn.
+func DecodeAgentServerMessages(data []byte) ([]*DecodedServerMessage, error) {
+	var msgs []*DecodedServerMessage
+	var turnEnded []*DecodedServerMessage
 
 	for len(data) > 0 {
 		num, typ, n := protowire.ConsumeTag(data)
 		if n < 0 {
-			return msg, fmt.Errorf("invalid tag")
+			return append(msgs, turnEnded...), fmt.Errorf("invalid tag")
 		}
 		data = data[n:]
 
@@ -106,34 +125,43 @@ func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
 		case protowire.BytesType:
 			val, n := protowire.ConsumeBytes(data)
 			if n < 0 {
-				return msg, fmt.Errorf("invalid bytes field %d", num)
+				return append(msgs, turnEnded...), fmt.Errorf("invalid bytes field %d", num)
 			}
 			data = data[n:]
 
 			// Debug: log top-level ASM fields
 			log.Debugf("DecodeAgentServerMessage: found ASM field %d, len=%d", num, len(val))
 
+			item := &DecodedServerMessage{Type: ServerMsgUnknown}
 			switch num {
 			case ASM_InteractionUpdate:
 				log.Debugf("DecodeAgentServerMessage: calling decodeInteractionUpdate")
-				decodeInteractionUpdate(val, msg)
+				decodeInteractionUpdate(val, item)
 			case ASM_ExecServerMessage:
 				log.Debugf("DecodeAgentServerMessage: calling decodeExecServerMessage")
-				decodeExecServerMessage(val, msg)
+				decodeExecServerMessage(val, item)
 			case ASM_KvServerMessage:
-				decodeKvServerMessage(val, msg)
+				decodeKvServerMessage(val, item)
 			case ASM_ConversationCheckpoint:
-				msg.Type = ServerMsgCheckpoint
-				msg.CheckpointData = append([]byte(nil), val...) // copy raw bytes
+				item.Type = ServerMsgCheckpoint
+				item.CheckpointData = append([]byte(nil), val...) // copy raw bytes
 				log.Debugf("DecodeAgentServerMessage: captured checkpoint %d bytes", len(val))
 			case ASM_InteractionQuery:
-				decodeInteractionQuery(val, msg)
+				decodeInteractionQuery(val, item)
+			}
+			if item.Type == ServerMsgUnknown {
+				continue
+			}
+			if item.Type == ServerMsgTurnEnded {
+				turnEnded = append(turnEnded, item)
+			} else {
+				msgs = append(msgs, item)
 			}
 
 		case protowire.VarintType:
 			_, n := protowire.ConsumeVarint(data)
 			if n < 0 {
-				return msg, fmt.Errorf("invalid varint field %d", num)
+				return append(msgs, turnEnded...), fmt.Errorf("invalid varint field %d", num)
 			}
 			data = data[n:]
 
@@ -141,13 +169,30 @@ func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
 			// Skip unknown wire types
 			n := protowire.ConsumeFieldValue(num, typ, data)
 			if n < 0 {
-				return msg, fmt.Errorf("invalid field %d", num)
+				return append(msgs, turnEnded...), fmt.Errorf("invalid field %d", num)
 			}
 			data = data[n:]
 		}
 	}
 
-	return msg, nil
+	return append(msgs, turnEnded...), nil
+}
+
+// DecodeAgentServerMessage parses an AgentServerMessage and returns a single
+// structured message, preferring any reply-required server request over
+// co-packed interaction updates or checkpoints. Callers that need all
+// co-packed messages should use DecodeAgentServerMessages.
+func DecodeAgentServerMessage(data []byte) (*DecodedServerMessage, error) {
+	msgs, err := DecodeAgentServerMessages(data)
+	if len(msgs) == 0 {
+		return &DecodedServerMessage{Type: ServerMsgUnknown}, err
+	}
+	for _, msg := range msgs {
+		if isReplyRequiredType(msg.Type) {
+			return msg, err
+		}
+	}
+	return msgs[len(msgs)-1], err
 }
 
 func decodeInteractionUpdate(data []byte, msg *DecodedServerMessage) {

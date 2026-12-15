@@ -266,3 +266,34 @@ func TestBuildOpenAIResponsesStreamErrorChunkRequestTimeoutIsServerError(t *test
 		t.Fatalf("failed.response.error.type = %v, want %q", got, "server_error")
 	}
 }
+
+func TestBuildOpenAIResponsesStreamErrorChunk_Devin403ContentPolicy(t *testing.T) {
+	const devinMsg = "devin upstream error (permission_denied): prompt blocked by our content policy"
+	chunk := BuildOpenAIResponsesStreamErrorChunk(http.StatusForbidden, devinMsg, 3)
+
+	var payload struct {
+		Type           string         `json:"type"`
+		Error          map[string]any `json:"error"`
+		SequenceNumber int            `json:"sequence_number"`
+	}
+	if err := json.Unmarshal(chunk, &payload); err != nil {
+		t.Fatalf("unmarshal devin chunk: %v", err)
+	}
+	if got := payload.Error["code"]; got != "unauthorized_client" {
+		t.Fatalf("devin 403 stream error.code = %v, want unauthorized_client", got)
+	}
+	if got := payload.Error["type"]; got != "invalid_request_error" {
+		t.Fatalf("devin 403 stream error.type = %v, want invalid_request_error", got)
+	}
+
+	regularChunk := BuildOpenAIResponsesStreamErrorChunk(http.StatusForbidden, "forbidden quota", 3)
+	var regularPayload struct {
+		Error map[string]any `json:"error"`
+	}
+	if err := json.Unmarshal(regularChunk, &regularPayload); err != nil {
+		t.Fatalf("unmarshal regular 403 chunk: %v", err)
+	}
+	if got := regularPayload.Error["code"]; got != "insufficient_quota" {
+		t.Fatalf("regular 403 stream error.code = %v, want insufficient_quota", got)
+	}
+}

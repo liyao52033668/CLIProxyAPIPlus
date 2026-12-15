@@ -57,6 +57,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	}
 	payload = e.obfuscateSensitiveWords(payload)
 	payload = sanitizeAntigravityGeminiRequestSignatures(baseModel, payload)
+	payload = ensureAntigravityClaudeFunctionCallIDs(baseModel, payload)
 	// countTokens accepts partial Content fragments, so pairing validation is
 	// relaxed here while generateContent keeps the strict check.
 	preparedPayload, _, errReplay := prepareAntigravityGeminiReasoningReplayPayloadForCountTokens(ctx, baseModel, req, opts, payload, true)
