@@ -123,13 +123,14 @@ func buildLobsterAIQuotaPayload(usage *lobsterauth.Usage, auth *coreauth.Auth) g
 // selects the first enabled credential; an index that matches nothing returns nil
 // so the caller reports a missing credential instead of silently using another one.
 func (h *Handler) findLobsterAIAuth(authIndex string) *coreauth.Auth {
-	if h == nil || h.authManager == nil {
+	manager := h.authManagerSnapshot()
+	if manager == nil {
 		return nil
 	}
 	authIndex = strings.TrimSpace(authIndex)
 
 	var fallback *coreauth.Auth
-	for _, auth := range h.authManager.List() {
+	for _, auth := range manager.List() {
 		if auth == nil {
 			continue
 		}

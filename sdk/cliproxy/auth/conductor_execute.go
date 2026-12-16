@@ -116,6 +116,14 @@ func (m *Manager) Update(ctx context.Context, auth *Auth) (*Auth, error) {
 	return m.update(ctx, auth, false)
 }
 
+// MergeActiveMetadata applies prepared fields only to the same active credential.
+func (m *Manager) MergeActiveMetadata(ctx context.Context, base, updated *Auth) (*Auth, error) {
+	if base == nil || updated == nil || base.ID != updated.ID {
+		return nil, nil
+	}
+	return m.updateMerged(ctx, base, updated, true, updateModePrepare)
+}
+
 func (m *Manager) update(ctx context.Context, auth *Auth, requireActive bool) (*Auth, error) {
 	return m.updateMerged(ctx, nil, auth, requireActive, updateModeReplace)
 }
@@ -169,6 +177,10 @@ func (m *Manager) updateMerged(ctx context.Context, base *Auth, auth *Auth, requ
 			auth = merged
 		}
 	} else if mode == updateModePrepare {
+		if requireActive && (base == nil || CredentialsChanged(base, existing)) {
+			m.mu.Unlock()
+			return nil, nil
+		}
 		if merged := MergePreparedAuth(base, existing, auth); merged != nil {
 			auth = merged
 		}
@@ -859,18 +871,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			execReq.Model = upstreamModel
 			executionSeq := m.nextExecutionSeq()
 			resp, errExec := executor.Execute(execCtx, auth, execReq, opts)
-			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: errExec == nil, IsAuto: opts.IsAuto, ExecutionSeq: executionSeq}
+			result := executionResult(auth.ID, provider, resultModel, opts.IsAuto, executionSeq, errExec)
 			if errExec != nil {
 				if errCtx := execCtx.Err(); errCtx != nil {
 					return cliproxyexecutor.Response{}, errCtx
 				}
-				result.Error = newErrorFromExecution(errExec)
-				if ra := retryAfterFromError(errExec); ra != nil {
-					result.RetryAfter = ra
-				}
-				if isCredentialScopedError(errExec) {
-					result.CredentialScope = true
-				}
+
 				m.MarkResult(execCtx, result)
 				if isRequestInvalidError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
@@ -968,7 +974,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			execReq.Model = upstreamModel
 			countExecutionSeq := m.nextExecutionSeq()
 			resp, errExec := executor.CountTokens(execCtx, auth, execReq, opts)
-			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: errExec == nil, IsAuto: opts.IsAuto, SkipQuotaObservation: true, ExecutionSeq: countExecutionSeq}
+			result := executionResult(auth.ID, provider, resultModel, opts.IsAuto, countExecutionSeq, errExec)
+			result.SkipQuotaObservation = true
 			if errExec != nil {
 				if errCtx := execCtx.Err(); errCtx != nil {
 					return cliproxyexecutor.Response{}, errCtx
@@ -980,13 +987,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					authErr = errExec
 					continue
 				}
-				result.Error = newErrorFromExecution(errExec)
-				if ra := retryAfterFromError(errExec); ra != nil {
-					result.RetryAfter = ra
-				}
-				if isCredentialScopedError(errExec) {
-					result.CredentialScope = true
-				}
+
 				m.MarkResult(execCtx, result)
 				if isRequestInvalidError(errExec) {
 					return cliproxyexecutor.Response{}, errExec

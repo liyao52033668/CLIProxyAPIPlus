@@ -239,6 +239,9 @@ type Server struct {
 	codeArtsOAuthHandler *codearts.OAuthWebHandler
 
 	codexWorkerCancel context.CancelFunc
+
+	// autoCheckinCancel stops both daily check-in workers.
+	autoCheckinCancel context.CancelFunc
 }
 
 // NewServer creates and initializes a new API server instance.
@@ -1080,6 +1083,11 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/copilot-quota", s.mgmt.GetCopilotQuota)
 		mgmt.GET("/kiro-quota", s.mgmt.GetKiroQuota)
 		mgmt.GET("/lobsterai-quota", s.mgmt.GetLobsterAIQuota)
+		mgmt.GET("/lobsterai-checkin", s.mgmt.GetLobsterAICheckin)
+		mgmt.POST("/lobsterai-checkin", s.mgmt.PostLobsterAICheckin)
+		mgmt.GET("/lobsterai-auto-checkin", s.mgmt.GetLobsterAIAutoCheckin)
+		mgmt.PUT("/lobsterai-auto-checkin", s.mgmt.PutLobsterAIAutoCheckin)
+		mgmt.PATCH("/lobsterai-auto-checkin", s.mgmt.PutLobsterAIAutoCheckin)
 		mgmt.GET("/qwenwork-quota", s.mgmt.GetQwenworkQuota)
 		s.mgmt.StartKiroQuotaRefresher()
 
@@ -1227,6 +1235,9 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.POST("/qoder-auth-url", s.mgmt.RequestQoderPATToken)
 		mgmt.GET("/qoder-campaigns", s.mgmt.GetQoderCampaigns)
 		mgmt.POST("/qoder-checkin", s.mgmt.PostQoderCheckin)
+		mgmt.GET("/qoder-auto-checkin", s.mgmt.GetQoderAutoCheckin)
+		mgmt.PUT("/qoder-auto-checkin", s.mgmt.PutQoderAutoCheckin)
+		mgmt.PATCH("/qoder-auto-checkin", s.mgmt.PutQoderAutoCheckin)
 		mgmt.GET("/codebuddy-auth-url", s.mgmt.RequestCodeBuddyToken)
 		mgmt.GET("/codebuddy-ai-auth-url", s.mgmt.RequestCodeBuddyAIToken)
 		mgmt.GET("/codearts-auth-url", s.mgmt.RequestCodeArtsToken)
@@ -2026,7 +2037,14 @@ func (s *Server) StartWithReady(ready chan<- struct{}) error {
 	s.listenerMu.Lock()
 	s.muxBaseListener = listener
 	s.muxHTTPListener = httpListener
+	checkinCtx, cancelCheckins := context.WithCancel(context.Background())
+	if s.mgmt != nil {
+		s.autoCheckinCancel = cancelCheckins
+		s.mgmt.StartQoderAutoCheckin(checkinCtx)
+		s.mgmt.StartLobsterAIAutoCheckin(checkinCtx)
+	}
 	s.listenerMu.Unlock()
+	defer cancelCheckins()
 
 	httpErrCh := make(chan error, 1)
 	acceptErrCh := make(chan error, 1)
@@ -2137,6 +2155,14 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 	if s.codexWorkerCancel != nil {
 		s.codexWorkerCancel()
+	}
+	s.listenerMu.Lock()
+	cancelCheckins := s.autoCheckinCancel
+	s.autoCheckinCancel = nil
+	s.listenerMu.Unlock()
+	if cancelCheckins != nil {
+		cancelCheckins()
+		s.mgmt.WaitCheckins(ctx)
 	}
 
 	s.listenerMu.Lock()

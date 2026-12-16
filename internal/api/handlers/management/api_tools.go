@@ -544,15 +544,23 @@ func (h *Handler) resolveQoderSessionToken(ctx context.Context, auth *coreauth.A
 		}
 	}
 
-	token, err := executor.EnsureQoderSessionAccessToken(ctx, auth, h.cfg)
+	manager := h.authManagerSnapshot()
+	base := auth.Clone()
+	token, err := executor.EnsureQoderSessionAccessToken(ctx, auth, h.configSnapshot())
 	if err != nil {
 		return "", err
 	}
-	if !hadSession && h.authManager != nil {
-		now := time.Now()
-		auth.LastRefreshedAt = now
-		auth.UpdatedAt = now
-		_, _ = h.authManager.Update(ctx, auth)
+	if !hadSession && manager != nil && auth.ID != "" && auth.Metadata["security_oauth_token"] != nil {
+		if manager != h.authManagerSnapshot() {
+			return "", errors.New("qoder: manager changed during update")
+		}
+		updated, errUpdate := manager.MergeActiveMetadata(ctx, base, auth)
+		if errUpdate != nil {
+			return "", fmt.Errorf("qoder: persist metadata: %w", errUpdate)
+		}
+		if updated == nil {
+			return "", errors.New("qoder: credential changed or inactive")
+		}
 	}
 	return token, nil
 }
@@ -1163,19 +1171,20 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth) http.RoundTripper {
 }
 
 func (h *Handler) apiCallTransportWithMode(auth *coreauth.Auth) (http.RoundTripper, bool) {
+	cfg := h.configSnapshot()
 	var proxyCandidates []string
 	if auth != nil {
 		if proxyStr := strings.TrimSpace(auth.ProxyURL); proxyStr != "" {
 			proxyCandidates = append(proxyCandidates, proxyStr)
 		}
-		if h != nil && h.cfg != nil {
-			if proxyStr := strings.TrimSpace(proxyURLFromAPIKeyConfig(h.cfg, auth)); proxyStr != "" {
+		if cfg != nil {
+			if proxyStr := strings.TrimSpace(proxyURLFromAPIKeyConfig(cfg, auth)); proxyStr != "" {
 				proxyCandidates = append(proxyCandidates, proxyStr)
 			}
 		}
 	}
-	if h != nil && h.cfg != nil {
-		if proxyStr := strings.TrimSpace(h.cfg.ProxyURL); proxyStr != "" {
+	if cfg != nil {
+		if proxyStr := strings.TrimSpace(cfg.ProxyURL); proxyStr != "" {
 			proxyCandidates = append(proxyCandidates, proxyStr)
 		}
 	}

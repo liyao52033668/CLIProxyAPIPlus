@@ -97,6 +97,9 @@ func (e *LobsterAIExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.
 
 // Execute performs a non-streaming request by aggregating the upstream SSE stream.
 func (e *LobsterAIExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	reporter := helps.NewUsageReporter(ctx, e.Identifier(), baseModel, auth)
@@ -132,6 +135,9 @@ func (e *LobsterAIExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 
 // ExecuteStream performs a streaming request and forwards upstream SSE frames.
 func (e *LobsterAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	reporter := helps.NewUsageReporter(ctx, e.Identifier(), baseModel, auth)
@@ -163,6 +169,7 @@ func (e *LobsterAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		seenDone := false
 		sawFinishReason := false
 		terminalSeen := false
+		pendingEventError := false
 		var streamErr error
 		// emit forwards one translated payload. A literal [DONE] is dropped
 		// because OpenAI-format handlers own the SSE terminator, while
@@ -188,12 +195,11 @@ func (e *LobsterAIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 			line := bytes.Clone(scanner.Bytes())
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) == 0 {
+			forceError, skip := lobsterAIEventHint(trimmed, &pendingEventError)
+			if skip {
 				continue
 			}
-			// LobsterAI emits prefixed SSE frames. Surface structured upstream
-			// error frames instead of letting the stream end silently.
-			if errFrame := lobsterAIStreamError(trimmed, req.Model); errFrame != nil {
+			if errFrame := lobsterAIStreamErrorWithHint(trimmed, req.Model, forceError); errFrame != nil {
 				log.Warnf("lobsterai: upstream stream error: %v", errFrame)
 				streamErr = errFrame
 				break
@@ -302,7 +308,7 @@ func (e *LobsterAIExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth
 	refreshCtx, cancel := context.WithTimeout(refreshCtx, lobsterAIRefreshTimeout)
 	defer cancel()
 
-	service, errService := e.newService(creds.BaseURL)
+	service, errService := e.newService(refreshCtx, auth, creds.BaseURL)
 	if errService != nil {
 		return auth, errService
 	}
@@ -336,10 +342,10 @@ func (e *LobsterAIExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth
 		}
 	}
 
-	if usage := lobsterai.FetchUsage(refreshCtx, service, accessToken); usage != nil {
+	if fetchedUsage := lobsterai.FetchUsage(refreshCtx, service, accessToken); fetchedUsage != nil {
 		updated.Quota = cliproxyauth.QuotaState{
 			ObservedAt: time.Now(),
-			Signals:    lobsterai.Signals(usage),
+			Signals:    lobsterai.Signals(fetchedUsage),
 		}
 	}
 	return updated, nil
@@ -353,8 +359,8 @@ func (e *LobsterAIExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.
 // newService builds the LobsterAI auth service bound to the configured proxy.
 // An operator-supplied base_url is validated before use so an auth file cannot
 // redirect credential traffic at a loopback or private address.
-func (e *LobsterAIExecutor) newService(baseURL string) (*lobsterai.Service, error) {
-	service := lobsterai.NewService(util.SetProxy(&e.cfg.SDKConfig, &http.Client{Timeout: lobsterAIRefreshTimeout}))
+func (e *LobsterAIExecutor) newService(ctx context.Context, auth *cliproxyauth.Auth, baseURL string) (*lobsterai.Service, error) {
+	service := lobsterai.NewService(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, lobsterAIRefreshTimeout))
 	if strings.TrimSpace(baseURL) == "" {
 		return service, nil
 	}
@@ -404,6 +410,7 @@ func (e *LobsterAIExecutor) preparePayload(req cliproxyexecutor.Request, opts cl
 	}
 	translated = applyLobsterAIUpstreamModel(translated, baseModel)
 	translated = forceLobsterAIStream(translated)
+	translated = normalizeLobsterAIToolChoice(translated)
 	return translated, from, to, nil
 }
 
@@ -430,6 +437,44 @@ func forceLobsterAIStream(payload []byte) []byte {
 		return payload
 	}
 	return updated
+}
+
+// normalizeLobsterAIToolChoice drops empty and "none" tool_choice values. The
+// upstream rejects them, and translators can emit "none" for clients that
+// disabled tool use.
+func normalizeLobsterAIToolChoice(payload []byte) []byte {
+	choice := gjson.GetBytes(payload, "tool_choice")
+	if !choice.Exists() {
+		return payload
+	}
+	switch value := choice.Value(); typed := value.(type) {
+	case nil:
+		updated, errDelete := sjson.DeleteBytes(payload, "tool_choice")
+		if errDelete != nil {
+			return payload
+		}
+		return updated
+	case string:
+		if strings.EqualFold(strings.TrimSpace(typed), "none") {
+			updated := payload
+			for _, key := range []string{"tool_choice", "tools", "parallel_tool_calls"} {
+				next, errDelete := sjson.DeleteBytes(updated, key)
+				if errDelete != nil {
+					return payload
+				}
+				updated = next
+			}
+			return updated
+		}
+		if strings.TrimSpace(typed) == "" {
+			updated, errDelete := sjson.DeleteBytes(payload, "tool_choice")
+			if errDelete != nil {
+				return payload
+			}
+			return updated
+		}
+	}
+	return payload
 }
 
 // doChat issues the chat request. Non-2xx responses are classified so the auth
@@ -474,45 +519,239 @@ func (e *LobsterAIExecutor) doChat(ctx context.Context, auth *cliproxyauth.Auth,
 		Body:     payload,
 	})
 	if errDo != nil {
-		return nil, toStatusErr(errDo)
+		return nil, classifyLobsterAIUpstreamError(errDo)
 	}
 	return httpResp, nil
 }
 
-// lobsterAIStreamError reports a structured upstream error frame.
+// lobsterAIHardCreditCooldown is the credential-wide cooldown applied when the
+// upstream reports an exhausted credit ledger. Credits are account-scoped, so
+// retrying another model on the same credential would fail the same way.
+const lobsterAIHardCreditCooldown = 12 * time.Hour
+
+// lobsterAIHardCreditMarkers detect an exhausted credit ledger in error frames
+// that omit the business code. Lower-case English and the upstream's Chinese
+// messages are both matched.
+var lobsterAIHardCreditMarkers = []string{"insufficient credit", "credit exhausted", "out of credit", "payment required", "credit not enough", "not enough credit", "free credits used up", "积分不足", "额度不足", "余额不足", "积分用完", "额度用尽", "没有积分", "积分耗尽", "额度已用完"}
+var lobsterAISessionDeadMarkers = []string{"token rejected", "refresh token was rejected", "登录已过期", "未登录", "session expired"}
+
+var lobsterAIRequestMarkers = []string{
+	"unknown model", "model not found", "invalid model", "model_not_found",
+	"invalid_request", "invalid request", "模型不存在", "模型不可用", "不支持的模型",
+}
+
 // lobsterAIStreamError reports a structured upstream error frame. Content frames
 // (those carrying choices) are never treated as errors.
 func lobsterAIStreamError(line []byte, model string) error {
-	payload := line
-	if bytes.HasPrefix(line, []byte("data:")) {
-		payload = bytes.TrimSpace(line[5:])
-	}
-	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) || !json.Valid(payload) {
+	return lobsterAIStreamErrorWithHint(line, model, false)
+}
+
+// lobsterAIStreamErrorWithHint classifies one SSE line. forceError marks the
+// data line that follows an `event: error` frame, which may omit both the
+// business code and the error object.
+func lobsterAIStreamErrorWithHint(line []byte, model string, forceError bool) error {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || lobsterAIEventIsError(trimmed) {
 		return nil
 	}
-	if gjson.GetBytes(payload, "choices").Exists() {
+	payload := trimmed
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		payload = bytes.TrimSpace(trimmed[5:])
+	}
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
 		return nil
 	}
-	code := gjson.GetBytes(payload, "code")
-	message := strings.TrimSpace(gjson.GetBytes(payload, "message").String())
-	if message == "" {
-		message = strings.TrimSpace(gjson.GetBytes(payload, "error.message").String())
-	}
-	if !code.Exists() || code.Int() == 0 {
-		if message == "" || !gjson.GetBytes(payload, "error").Exists() {
+	var code gjson.Result
+	message := string(payload)
+	explicit := forceError
+	if json.Valid(payload) {
+		if gjson.GetBytes(payload, "choices").IsArray() {
 			return nil
 		}
+		code = lobsterAIErrorCode(payload)
+		message = lobsterAIErrorMessage(payload)
+		obj := gjson.GetBytes(payload, "error")
+		text := strings.TrimSpace(obj.String())
+		hasError := text != "" && text != "false" && text != "null" && text != "{}" && text != "[]" && text != "0"
+		if obj.Type == gjson.String && hasError && message == "" {
+			message = text
+		}
+		explicit = explicit || hasError || strings.EqualFold(gjson.GetBytes(payload, "type").String(), "error") || code.Int() != 0
+		if !explicit && (code.String() == "0" || strings.EqualFold(gjson.GetBytes(payload, "type").String(), "ping")) {
+			return nil
+		}
+	} else if !forceError {
+		return nil
+	}
+	status, requestScoped, credentialScoped, retryAfter, matched := classifyLobsterAIError(code, message)
+	if !matched {
+		if !explicit {
+			return nil
+		}
+		status = http.StatusBadGateway
 	}
 	if message == "" {
-		message = strings.TrimSpace(string(payload))
+		message = string(payload)
 	}
-	return &lobsterAIStreamErrorValue{status: httpStatusForCode(code), message: message, model: model}
+	return &lobsterAIStreamErrorValue{
+		status:           status,
+		message:          message,
+		model:            model,
+		requestScoped:    requestScoped,
+		credentialScoped: credentialScoped,
+		retryAfter:       retryAfter,
+	}
+}
+
+// lobsterAIEventIsError reports an SSE `event: error` line.
+func lobsterAIEventHint(line []byte, pending *bool) (force, skip bool) {
+	if len(line) == 0 || bytes.HasPrefix(line, []byte("event:")) {
+		*pending = lobsterAIEventIsError(line)
+		return false, true
+	}
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return false, false
+	}
+	force = *pending
+	*pending = false
+	return force, false
+}
+
+func lobsterAIErrorCode(body []byte) gjson.Result {
+	code := gjson.GetBytes(body, "code")
+	if code.Int() == 0 {
+		if inner := gjson.GetBytes(body, "error.code"); inner.String() != "" {
+			return inner
+		}
+	}
+	return code
+}
+
+func lobsterAIEventIsError(line []byte) bool {
+	if !bytes.HasPrefix(line, []byte("event:")) {
+		return false
+	}
+	return bytes.EqualFold(bytes.TrimSpace(line[len("event:"):]), []byte("error"))
+}
+
+// lobsterAIErrorMessage extracts the human-readable error text from a frame.
+func lobsterAIErrorMessage(payload []byte) string {
+	for _, path := range []string{"message", "msg", "error.message", "error_description", "error.type"} {
+		if value := strings.TrimSpace(gjson.GetBytes(payload, path).String()); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// classifyLobsterAIError maps a business code and/or message onto an HTTP
+// status. The last return value reports whether anything matched; when it is
+// false callers keep the transport status (or fall back to 502 for 200 frames).
+func classifyLobsterAIError(code gjson.Result, message string) (status int, requestScoped bool, credentialScoped bool, retryAfter *time.Duration, matched bool) {
+	hasCode := code.Exists() && code.Int() != 0
+	if hasCode {
+		switch code.Int() {
+		case 40100, 40101, -1:
+			// The user endpoints answer -1 (not logged in) when the credential
+			// is not accepted, which the conductor treats as a session failure.
+			return http.StatusUnauthorized, false, false, nil, true
+		case 40200, 40201, 40202, 41606, 41607, 41608:
+			cooldown := lobsterAIHardCreditCooldown
+			return http.StatusPaymentRequired, false, true, &cooldown, true
+		case 40300:
+			// Unsupported model: a deterministic request fault, not an upstream
+			// outage. Returning 400 keeps healthy credentials out of rotation.
+			return http.StatusBadRequest, true, false, nil, true
+		}
+	}
+	lower := strings.ToLower(message)
+	switch strings.ToLower(strings.TrimSpace(code.String())) {
+	case "insufficient_credits", "insufficient_balance", "payment_required", "credit_exhausted":
+		cooldown := lobsterAIHardCreditCooldown
+		return http.StatusPaymentRequired, false, true, &cooldown, true
+	case "session_expired", "token_expired":
+		return http.StatusUnauthorized, false, false, nil, true
+	case "rate_limit_exceeded", "too_many_requests":
+		return http.StatusTooManyRequests, false, false, nil, true
+	case "model_not_found":
+		return http.StatusBadRequest, true, false, nil, true
+	}
+	if containsLobsterAIMarker(lower, lobsterAISessionDeadMarkers) {
+		return http.StatusUnauthorized, false, false, nil, true
+	}
+	if containsLobsterAIMarker(lower, lobsterAIHardCreditMarkers) {
+		cooldown := lobsterAIHardCreditCooldown
+		return http.StatusPaymentRequired, false, true, &cooldown, true
+	}
+	if containsLobsterAIMarker(lower, lobsterAIRequestMarkers) {
+		return http.StatusBadRequest, true, false, nil, true
+	}
+	return 0, false, false, nil, false
+}
+
+// containsLobsterAIMarker reports whether the lower-cased message contains one
+// of the markers.
+func containsLobsterAIMarker(lowerMessage string, markers []string) bool {
+	for _, marker := range markers {
+		if strings.Contains(lowerMessage, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyLobsterAIUpstreamError keeps transport failures intact but upgrades
+// body-encoded business errors to their real status (session, credits, request
+// fault) so the conductor can cool, rotate, or reject correctly.
+func classifyLobsterAIUpstreamError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var upstream helps.UpstreamStatusError
+	if !errors.As(err, &upstream) {
+		return toStatusErr(err)
+	}
+	converted := statusErr{code: upstream.Code, msg: upstream.Msg, retryAfter: upstream.RetryAfter()}
+	body := []byte(strings.TrimSpace(upstream.Msg))
+	message := string(body)
+	var code gjson.Result
+	if json.Valid(body) {
+		code = lobsterAIErrorCode(body)
+		message = lobsterAIErrorMessage(body)
+		if message == "" && gjson.GetBytes(body, "error").Type == gjson.String {
+			message = gjson.GetBytes(body, "error").String()
+		}
+	}
+	if upstream.Code == http.StatusTooManyRequests {
+		// Only an explicit exhausted-ledger code supersedes a rate limit.
+		if status, _, _, _, _ := classifyLobsterAIError(code, ""); status != http.StatusPaymentRequired {
+			return converted
+		}
+	}
+	if status, request, credential, delay, matched := classifyLobsterAIError(code, message); matched {
+		converted.code = status
+		converted.requestScoped = request
+		converted.credentialScoped = credential
+		if delay != nil && (converted.retryAfter == nil || *delay > *converted.retryAfter) {
+			converted.retryAfter = delay
+		}
+		return converted
+	}
+	if upstream.Code == http.StatusBadRequest || upstream.Code == http.StatusUnprocessableEntity {
+		// A plain 4xx from this upstream is a deterministic request fault; the
+		// credential stays healthy and the request is not retried elsewhere.
+		converted.requestScoped = true
+	}
+	return converted
 }
 
 type lobsterAIStreamErrorValue struct {
-	status  int
-	message string
-	model   string
+	status           int
+	message          string
+	model            string
+	requestScoped    bool
+	credentialScoped bool
+	retryAfter       *time.Duration
 }
 
 func (e *lobsterAIStreamErrorValue) Error() string {
@@ -523,24 +762,16 @@ func (e *lobsterAIStreamErrorValue) Error() string {
 // credential down when the upstream session expired mid-stream.
 func (e *lobsterAIStreamErrorValue) StatusCode() int { return e.status }
 
-// httpStatusForCode maps LobsterAI business codes onto HTTP statuses.
-func httpStatusForCode(code gjson.Result) int {
-	if !code.Exists() {
-		return http.StatusBadGateway
-	}
-	switch code.Int() {
-	case 40100, 40101:
-		return http.StatusUnauthorized
-	case -1:
-		// The user endpoints answer -1 (not logged in) when the credential is not
-		// accepted, which the conductor treats as a session failure.
-		return http.StatusUnauthorized
-	case 40200, 40201, 40202, 41606, 41607, 41608:
-		return http.StatusPaymentRequired
-	default:
-		return http.StatusBadGateway
-	}
-}
+// IsRequestScoped reports a deterministic request fault (for example an
+// unsupported model) that must not rotate or cool healthy credentials.
+func (e *lobsterAIStreamErrorValue) IsRequestScoped() bool { return e.requestScoped }
+
+// IsCredentialScoped reports an account-wide quota failure: every model on the
+// credential is affected.
+func (e *lobsterAIStreamErrorValue) IsCredentialScoped() bool { return e.credentialScoped }
+
+// RetryAfter carries the hard-credit cooldown to the conductor.
+func (e *lobsterAIStreamErrorValue) RetryAfter() *time.Duration { return e.retryAfter }
 
 // aggregateLobsterAIStream folds the upstream SSE stream into one chat.completion.
 func aggregateLobsterAIStream(reader interface{ Read([]byte) (int, error) }, model string) ([]byte, usage.Detail, error) {
@@ -556,21 +787,23 @@ func aggregateLobsterAIStream(reader interface{ Read([]byte) (int, error) }, mod
 		toolCalls    = map[int]*lobsterAIToolCall{}
 		usageDetail  usage.Detail
 		sawFrame     bool
+		sawDelta     bool
 	)
 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
+	pendingEventError := false
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
+		forceError, skip := lobsterAIEventHint(line, &pendingEventError)
+		if skip {
 			continue
 		}
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			// A JSON error envelope can arrive with HTTP 200. Surface it instead
-			// of reporting a generic empty response.
-			if errEnvelope := lobsterAIStreamError(line, model); errEnvelope != nil {
-				return nil, usageDetail, errEnvelope
-			}
+		isDataLine := bytes.HasPrefix(line, []byte("data:"))
+		if errFrame := lobsterAIStreamErrorWithHint(line, model, forceError); errFrame != nil {
+			return nil, usageDetail, errFrame
+		}
+		if !isDataLine {
 			continue
 		}
 		payload := bytes.TrimSpace(line[5:])
@@ -598,13 +831,25 @@ func aggregateLobsterAIStream(reader interface{ Read([]byte) (int, error) }, mod
 				finishReason = reason
 			}
 			delta := choice.Get("delta")
+			// Some compatible servers return a full message instead of incremental deltas.
+			if msg := choice.Get("message"); msg.IsObject() && (!delta.IsObject() || len(delta.Map()) == 0) {
+				if !sawDelta && reasoning.Len() == 0 && len(toolCalls) == 0 {
+					delta = msg
+				}
+			}
 			if roleValue := delta.Get("role").String(); roleValue != "" {
 				role = roleValue
 			}
-			content.WriteString(delta.Get("content").String())
+			if deltaContent := delta.Get("content").String(); deltaContent != "" {
+				content.WriteString(deltaContent)
+				sawDelta = true
+			}
 			reasoning.WriteString(delta.Get("reasoning_content").String())
-			for _, call := range delta.Get("tool_calls").Array() {
-				index := int(call.Get("index").Int())
+			for pos, call := range delta.Get("tool_calls").Array() {
+				index := pos
+				if explicit := call.Get("index"); explicit.Exists() {
+					index = int(explicit.Int())
+				}
 				merged, seen := toolCalls[index]
 				if !seen {
 					merged = &lobsterAIToolCall{}
@@ -612,6 +857,14 @@ func aggregateLobsterAIStream(reader interface{ Read([]byte) (int, error) }, mod
 					toolOrder = append(toolOrder, index)
 				}
 				merged.merge(call)
+			}
+			// Some upstream chunks put the full message in choices[].message
+			// instead of delta; accept it when no delta content arrived.
+			if !sawDelta {
+				if msgContent := choice.Get("message.content").String(); msgContent != "" {
+					content.WriteString(msgContent)
+					sawDelta = true
+				}
 			}
 		}
 	}
@@ -731,7 +984,7 @@ func FetchLobsterAIModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *con
 		log.Debug("lobsterai: no access token, using static model list")
 		return static
 	}
-	service := lobsterai.NewService(helps.NewProxyAwareHTTPClient(ctx, cfg, auth, 15*time.Second))
+	service := lobsterai.NewService(helps.NewProxyAwareHTTPClient(ctx, cfg, auth, 0))
 	if creds.BaseURL != "" {
 		baseURL, errBase := resolveBaseURL(creds.BaseURL)
 		if errBase != nil {

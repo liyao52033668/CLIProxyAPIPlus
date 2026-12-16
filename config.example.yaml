@@ -306,6 +306,22 @@ ws-auth: true
 #   # without a third-party brand sentence are sent byte-identical.
 #   # Default: true.
 #   identity-guard: true
+#   queue-max-rounds: 3               # max wait rounds per request for upstream 10605 queue (wait mode)
+#   queue-max-wait-seconds: 180       # max single wait
+#   queue-budget-seconds: 600         # total queue wait budget per request
+#   queue-jitter-seconds: 2           # extra 0..N second jitter
+#   queue-wait-mode: visible          # visible/fast: immediate 503 + Retry-After; wait: silent wait then retry
+#   tool-result-keep-chars: 2000      # per-side chars kept when trimming older tool results (0 disables)
+#   tool-result-keep-tail: 1          # number of latest tool results kept intact
+#   structured-tool-history: auto     # auto / on / off
+#   max-request-body-mb: 29           # outbound encoded body cap before local 413
+#   pacing-max-concurrency: 0         # per-credential concurrency gate (0 disables)
+#   pacing-min-gap-ms: 0              # per-credential minimum request gap (0 disables)
+#   # Daily background sweep: once per configured day it walks every enabled Qoder
+#   # credential and claims any campaign whose claim_status is CLAIMABLE.
+#   # Default: false (manual check-in only).
+#   auto-checkin: false
+#   checkin-timezone: "Asia/Shanghai"  # Optional IANA reset timezone; defaults to local time.
 
 # Devin provider behavior.
 # devin:
@@ -325,9 +341,9 @@ ws-auth: true
 #     - "custom-sensitive-word"
 
 # LobsterAI provider behavior.
-# LobsterAI (NetEase Youdao) is driven entirely by auth files created through the
-# browser login flow (GET /v0/management/lobsterai-auth-url); there is no config
-# section. Each auth file is a JSON object with "type": "lobsterai":
+# LobsterAI (NetEase Youdao) is driven by auth files created through the
+# browser login flow (GET /v0/management/lobsterai-auth-url). Each auth file is
+# a JSON object with "type": "lobsterai":
 #   {
 #     "type": "lobsterai",
 #     "access_token": "...",                  # Bearer token for /api/proxy/v1/chat/completions
@@ -341,6 +357,14 @@ ws-auth: true
 # The login portal only accepts http://127.0.0.1:<server port>/auth/callback as
 # its redirect target, so the browser must run on the same machine as this server
 # unless the callback URL is submitted through POST /oauth-callback.
+#
+# Optional provider behavior:
+lobsterai:
+  # When true, a daily background sweep claims the daily check-in reward for
+  # every enabled LobsterAI credential once per configured day. When false (default),
+  # only the manual Daily Check-in button in the panel claims it.
+  auto-checkin: false
+#   checkin-timezone: "Asia/Shanghai"  # Optional IANA reset timezone; defaults to local time.
 
 # xAI provider behavior.
 xai:
@@ -779,18 +803,3 @@ streaming:
 # Login via: ./cli-proxy-api --joycode-login
 # Or use the web OAuth flow at: http://localhost:<port>/v0/oauth/joycode
 # After login, credentials are saved in the auth directory (default: ~/.cli-proxy-api/)
-
-# Qoder provider behavior (optional tuning; defaults shown).
-# qoder:
-#   identity-guard: true              # neutralize third-party agent identity sentences (10605 brand gate)
-#   queue-max-rounds: 3               # max wait rounds per request for upstream 10605 queue (wait mode)
-#   queue-max-wait-seconds: 180       # max single wait
-#   queue-budget-seconds: 600         # total queue wait budget per request
-#   queue-jitter-seconds: 2           # extra 0..N second jitter
-#   queue-wait-mode: visible          # visible/fast: immediate 503 + Retry-After; wait: silent wait then retry
-#   tool-result-keep-chars: 2000      # per-side chars kept when trimming older tool results (0 disables)
-#   tool-result-keep-tail: 1          # number of latest tool results kept intact
-#   structured-tool-history: auto     # auto / on / off
-#   max-request-body-mb: 29           # outbound encoded body cap before local 413
-#   pacing-max-concurrency: 0         # per-credential concurrency gate (0 disables)
-#   pacing-min-gap-ms: 0              # per-credential minimum request gap (0 disables)

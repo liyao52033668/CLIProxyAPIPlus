@@ -11,13 +11,13 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-
-	"github.com/tidwall/gjson"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	qoderauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/qoder"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
+	"github.com/tidwall/gjson"
 )
 
 var qoderCampaignTransportFactory = func(h *Handler, auth *coreauth.Auth) (http.RoundTripper, bool) {
@@ -34,7 +34,7 @@ const (
 //
 // Endpoint: GET /v0/management/qoder-campaigns?auth_index=<index>
 func (h *Handler) GetQoderCampaigns(c *gin.Context) {
-	auth := h.findQoderAuth(strings.TrimSpace(c.Query("auth_index")))
+	auth := h.findQoderAuth(checkinIndex(c))
 	if auth == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no qoder credential found"})
 		return
@@ -55,16 +55,47 @@ func (h *Handler) GetQoderCampaigns(c *gin.Context) {
 //
 // Endpoint: POST /v0/management/qoder-checkin
 func (h *Handler) PostQoderCheckin(c *gin.Context) {
-	auth := h.findQoderAuth(strings.TrimSpace(c.Query("auth_index")))
+	auth := h.findQoderAuth(checkinIndex(c))
 	if auth == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no qoder credential found"})
 		return
 	}
 	ctx := c.Request.Context()
-	list, err := h.qoderCampaigns(ctx, auth)
+	_, zone := h.dailySettings("qoder")
+	now := time.Now()
+	day := checkinDay(now, zone)
+	if !h.qoderDaily.begin(auth.ID, day, now, false) {
+		c.JSON(http.StatusConflict, gin.H{"error": "check-in already in progress"})
+		return
+	}
+	success := false
+	defer func() { h.qoderDaily.finish(auth.ID, day, time.Now(), success) }()
+	list, claimed, err := h.claimQoderCampaigns(ctx, auth)
+	success = err == nil && qoderConfirmed(list, claimed)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "qoder campaigns request failed: " + err.Error()})
 		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"auth_index": auth.Index,
+		"auth_name":  auth.FileName,
+		"campaigns":  list,
+		"results":    claimed,
+	})
+}
+
+// claimQoderCampaigns lists the campaigns for one credential and claims every
+// campaign that is currently CLAIMABLE. It returns the campaign snapshot
+// observed before claiming together with the per-campaign claim outcomes.
+func (h *Handler) claimQoderCampaigns(ctx context.Context, auth *coreauth.Auth) ([]map[string]any, []map[string]any, error) {
+	batch, errPrepare := h.newQoderBatch(ctx, auth)
+	if errPrepare != nil {
+		return nil, nil, errPrepare
+	}
+	defer batch.close()
+	list, errList := batch.list(ctx)
+	if errList != nil {
+		return nil, nil, errList
 	}
 	claimed := make([]map[string]any, 0)
 	for _, item := range list {
@@ -76,32 +107,31 @@ func (h *Handler) PostQoderCheckin(c *gin.Context) {
 		if id == "" {
 			continue
 		}
-		outcome, errClaim := h.qoderClaimCampaign(ctx, auth, id)
+		if errCtx := ctx.Err(); errCtx != nil {
+			return nil, nil, errCtx
+		}
+		outcome, errClaim := batch.claim(ctx, id)
 		if errClaim != nil {
 			claimed = append(claimed, map[string]any{"campaign_id": id, "ok": false, "error": errClaim.Error()})
 			continue
 		}
 		claimed = append(claimed, outcome)
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"auth_index": auth.Index,
-		"auth_name":  auth.FileName,
-		"campaigns":  list,
-		"results":    claimed,
-	})
+	return list, claimed, nil
 }
 
 func (h *Handler) findQoderAuth(authIndex string) *coreauth.Auth {
-	if h == nil || h.authManager == nil {
+	manager := h.authManagerSnapshot()
+	if manager == nil {
 		return nil
 	}
 	if authIndex != "" {
-		if auth, ok := h.authManager.GetByIndex(authIndex); ok && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "qoder") {
+		if auth, ok := manager.GetByIndex(authIndex); ok && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "qoder") {
 			return auth
 		}
 		return nil
 	}
-	auths := h.authManager.List()
+	auths := manager.List()
 	candidates := make([]*coreauth.Auth, 0, len(auths))
 	for _, auth := range auths {
 		if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "qoder") {
@@ -159,49 +189,69 @@ func (h *Handler) qoderCampaignHTTPClient(auth *coreauth.Auth, targetURL *url.UR
 	}
 }
 
-func (h *Handler) qoderCampaigns(ctx context.Context, auth *coreauth.Auth) ([]map[string]any, error) {
-	headers, err := h.qoderDesktopHeaders(ctx, auth)
-	if err != nil {
-		return nil, err
-	}
-	base, errBase := h.qoderOpenAPIBaseForAuth(ctx, auth)
-	if errBase != nil {
-		return nil, errBase
-	}
-	targetURL := base + qoderCampaignsPath
-	body, err := h.qoderHTTPGet(ctx, auth, targetURL, headers)
-	if err != nil {
-		return nil, err
-	}
-	root := gjson.ParseBytes(body)
-	return normalizeQoderCampaigns(root), nil
+type qoderBatch struct {
+	base    string
+	headers http.Header
+	client  *http.Client
 }
 
-func (h *Handler) qoderClaimCampaign(ctx context.Context, auth *coreauth.Auth, campaignID string) (map[string]any, error) {
-	campaignID = strings.TrimSpace(campaignID)
-	if campaignID == "" {
-		return nil, errors.New("campaign id is empty")
-	}
-	headers, err := h.qoderDesktopHeaders(ctx, auth)
-	if err != nil {
-		return nil, err
+func (h *Handler) newQoderBatch(ctx context.Context, auth *coreauth.Auth) (*qoderBatch, error) {
+	headers, errHeaders := h.qoderDesktopHeaders(ctx, auth)
+	if errHeaders != nil {
+		return nil, errHeaders
 	}
 	base, errBase := h.qoderOpenAPIBaseForAuth(ctx, auth)
 	if errBase != nil {
 		return nil, errBase
 	}
-	headers.Set("Content-Type", "application/json")
-	targetURL := base + fmt.Sprintf(qoderClaimPathFmt, url.PathEscape(campaignID))
-	parsedURL, errParse := url.Parse(targetURL)
+	parsed, errParse := url.Parse(base + qoderCampaignsPath)
 	if errParse != nil {
 		return nil, errParse
 	}
+	return &qoderBatch{base: base, headers: headers, client: h.qoderCampaignHTTPClient(auth, parsed)}, nil
+}
+
+func (b *qoderBatch) close() {
+	if tr, ok := b.client.Transport.(*securedAPICallTransport); ok && !tr.proxied {
+		if t, okTransport := tr.pinnedBase.(*http.Transport); okTransport {
+			t.CloseIdleConnections()
+		}
+	}
+}
+
+func (h *Handler) qoderCampaigns(ctx context.Context, auth *coreauth.Auth) ([]map[string]any, error) {
+	b, err := h.newQoderBatch(ctx, auth)
+	if err != nil {
+		return nil, err
+	}
+	defer b.close()
+	return b.list(ctx)
+}
+
+func (h *Handler) qoderClaimCampaign(ctx context.Context, auth *coreauth.Auth, id string) (map[string]any, error) {
+	b, err := h.newQoderBatch(ctx, auth)
+	if err != nil {
+		return nil, err
+	}
+	defer b.close()
+	return b.claim(ctx, id)
+}
+
+func (b *qoderBatch) claim(ctx context.Context, id string) (map[string]any, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("campaign id is empty")
+	}
+	campaignID := id
+	headers := b.headers.Clone()
+	headers.Set("Content-Type", "application/json")
+	targetURL := b.base + fmt.Sprintf(qoderClaimPathFmt, url.PathEscape(id))
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader([]byte("{}")))
 	if errReq != nil {
 		return nil, errReq
 	}
 	req.Header = headers
-	client := h.qoderCampaignHTTPClient(auth, parsedURL)
+	client := b.client
 	resp, errDo := client.Do(req)
 	if errDo != nil {
 		return nil, errDo
@@ -225,22 +275,20 @@ func (h *Handler) qoderClaimCampaign(ctx context.Context, auth *coreauth.Auth, c
 		"failure_code": root.Get("failureCode").String(),
 	}
 	if !out["ok"].(bool) {
-		out["error"] = strings.TrimSpace(string(raw))
+		out["error"] = qoderErrorExcerpt(raw)
 	}
 	return out, nil
 }
 
-func (h *Handler) qoderHTTPGet(ctx context.Context, auth *coreauth.Auth, targetURL string, headers http.Header) ([]byte, error) {
-	parsedURL, errParse := url.Parse(targetURL)
-	if errParse != nil {
-		return nil, errParse
-	}
+func (b *qoderBatch) list(ctx context.Context) ([]map[string]any, error) {
+	targetURL := b.base + qoderCampaignsPath
+	headers := b.headers.Clone()
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if errReq != nil {
 		return nil, errReq
 	}
 	req.Header = headers
-	client := h.qoderCampaignHTTPClient(auth, parsedURL)
+	client := b.client
 	resp, errDo := client.Do(req)
 	if errDo != nil {
 		return nil, errDo
@@ -255,9 +303,9 @@ func (h *Handler) qoderHTTPGet(ctx context.Context, auth *coreauth.Auth, targetU
 		return nil, errRead
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &qoderHTTPStatusError{status: resp.StatusCode, body: strings.TrimSpace(string(raw))}
+		return nil, &qoderHTTPStatusError{status: resp.StatusCode, body: qoderErrorExcerpt(raw)}
 	}
-	return raw, nil
+	return normalizeQoderCampaigns(gjson.ParseBytes(raw)), nil
 }
 
 type qoderHTTPStatusError struct {
@@ -361,4 +409,15 @@ func jsonString(value any) string {
 		return ""
 	}
 	return string(data)
+}
+
+func qoderErrorExcerpt(raw []byte) string {
+	if len(raw) > 800 {
+		raw = raw[:800]
+	}
+	r := []rune(strings.TrimSpace(string(raw)))
+	if len(r) > 200 {
+		r = r[:200]
+	}
+	return string(r)
 }

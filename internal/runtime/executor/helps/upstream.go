@@ -123,7 +123,11 @@ func DoStream(ctx context.Context, cfg *config.Config, req UpstreamRequest) (*ht
 			errBody = ReadHTTPErrorBodyWithDecode(ctx, cfg, httpResp, req.Decode)
 		}
 		CloseResponseBody(req.Provider, httpResp.Body)
-		return nil, UpstreamStatusError{Code: httpResp.StatusCode, Msg: string(errBody)}
+		upstreamErr := UpstreamStatusError{Code: httpResp.StatusCode, Msg: string(errBody)}
+		if req.Provider == "lobsterai" {
+			upstreamErr = upstreamErr.WithRetryAfter(parseRetryAfterHeaderDuration(httpResp.Header, time.Now(), false))
+		}
+		return nil, upstreamErr
 	}
 	if req.Decode != nil {
 		decoded, errDecode := req.Decode(httpResp.Body, httpResp.Header.Get("Content-Encoding"))

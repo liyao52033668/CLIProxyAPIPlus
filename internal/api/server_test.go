@@ -131,6 +131,9 @@ func newTestServer(t *testing.T) *Server {
 
 func TestServerStartWithReadySignalsAfterListen(t *testing.T) {
 	server := newTestServer(t)
+	if server.autoCheckinCancel != nil {
+		t.Fatal("check-in workers started before listen")
+	}
 	ready := make(chan struct{})
 	errCh := make(chan error, 1)
 	go func() {

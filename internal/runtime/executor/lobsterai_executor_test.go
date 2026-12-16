@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
@@ -264,12 +266,12 @@ func TestLobsterAIStreamErrorSurfacesBusinessFailures(t *testing.T) {
 	if errFrame == nil {
 		t.Fatal("lobsterAIStreamError returned nil for an expired session frame")
 	}
-	statusErr, ok := errFrame.(interface{ StatusCode() int })
+	statusValue, ok := errFrame.(interface{ StatusCode() int })
 	if !ok {
 		t.Fatalf("error type %T does not expose StatusCode()", errFrame)
 	}
-	if statusErr.StatusCode() != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401", statusErr.StatusCode())
+	if statusValue.StatusCode() != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", statusValue.StatusCode())
 	}
 
 	quotaFrame := []byte(`data: {"code":40202,"message":"积分额度已用完"}`)
@@ -315,12 +317,12 @@ func TestAggregateLobsterAIStreamSurfacesErrorEnvelope(t *testing.T) {
 	if errAggregate == nil {
 		t.Fatal("aggregateLobsterAIStream returned nil error for an error envelope")
 	}
-	statusErr, ok := errAggregate.(interface{ StatusCode() int })
+	statusValue, ok := errAggregate.(interface{ StatusCode() int })
 	if !ok {
 		t.Fatalf("error type %T does not expose StatusCode()", errAggregate)
 	}
-	if statusErr.StatusCode() != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401", statusErr.StatusCode())
+	if statusValue.StatusCode() != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", statusValue.StatusCode())
 	}
 }
 
@@ -743,5 +745,192 @@ func TestLobsterAIResponsesCleanEOF(t *testing.T) {
 	output, err = collectLobsterAIStreamFor(t, first, sdktranslator.FormatOpenAIResponse)
 	if err == nil || strings.Contains(output, "response.completed") {
 		t.Fatalf("truncated stream: %s, err=%v", output, err)
+	}
+}
+
+func TestAggregateLobsterAIStreamSurfacesDataErrorFrames(t *testing.T) {
+	body := "data: {\"code\":40201,\"message\":\"免费额度已用完，请升级套餐\"}\n\n"
+	_, _, errAggregate := aggregateLobsterAIStream(strings.NewReader(body), "glm-5")
+	if errAggregate == nil {
+		t.Fatal("aggregateLobsterAIStream swallowed a data-frame business error")
+	}
+	statusValue, ok := errAggregate.(interface{ StatusCode() int })
+	if !ok || statusValue.StatusCode() != http.StatusPaymentRequired {
+		t.Fatalf("status = %#v, want 402", errAggregate)
+	}
+	if scoped, okScoped := errAggregate.(interface{ IsCredentialScoped() bool }); !okScoped || !scoped.IsCredentialScoped() {
+		t.Fatalf("error %T is not credential-scoped", errAggregate)
+	}
+	if retry, okRetry := errAggregate.(interface{ RetryAfter() *time.Duration }); !okRetry || retry.RetryAfter() == nil || *retry.RetryAfter() != 12*time.Hour {
+		t.Fatalf("retryAfter = %#v, want 12h", errAggregate)
+	}
+}
+
+func TestAggregateLobsterAIStreamSurfacesEventErrorFrame(t *testing.T) {
+	body := "event: error\ndata: {\"message\":\"免费额度已用完，请升级套餐\"}\n\n"
+	_, _, errAggregate := aggregateLobsterAIStream(strings.NewReader(body), "glm-5")
+	if errAggregate == nil {
+		t.Fatal("aggregateLobsterAIStream swallowed an event:error frame")
+	}
+	statusValue, ok := errAggregate.(interface{ StatusCode() int })
+	if !ok || statusValue.StatusCode() != http.StatusPaymentRequired {
+		t.Fatalf("status = %#v, want 402", errAggregate)
+	}
+}
+
+func TestLobsterAIStreamErrorReadsNestedErrorCode(t *testing.T) {
+	errFrame := lobsterAIStreamError([]byte(`data: {"error":{"code":40100,"message":"登录已过期"}}`), "glm-5")
+	if errFrame == nil {
+		t.Fatal("lobsterAIStreamError ignored a nested error.code frame")
+	}
+	statusValue, ok := errFrame.(interface{ StatusCode() int })
+	if !ok || statusValue.StatusCode() != http.StatusUnauthorized {
+		t.Fatalf("status = %#v, want 401", errFrame)
+	}
+}
+
+func TestLobsterAIStreamErrorKeepsRequestFaultsOffTheCredential(t *testing.T) {
+	errFrame := lobsterAIStreamError([]byte(`data: {"code":40300,"message":"model not found"}`), "glm-5")
+	if errFrame == nil {
+		t.Fatal("lobsterAIStreamError ignored the unsupported-model frame")
+	}
+	statusValue, ok := errFrame.(interface{ StatusCode() int })
+	if !ok || statusValue.StatusCode() != http.StatusBadRequest {
+		t.Fatalf("status = %#v, want 400", errFrame)
+	}
+	if scoped, okScoped := errFrame.(interface{ IsRequestScoped() bool }); !okScoped || !scoped.IsRequestScoped() {
+		t.Fatalf("error %T is not request-scoped", errFrame)
+	}
+}
+
+func TestNormalizeLobsterAIToolChoice(t *testing.T) {
+	dropped := []string{
+		`{"model":"glm-5","tool_choice":"none"}`,
+		`{"model":"glm-5","tool_choice":""}`,
+		`{"model":"glm-5","tool_choice":"  "}`,
+		`{"model":"glm-5","tool_choice":null}`,
+	}
+	for _, input := range dropped {
+		got := string(normalizeLobsterAIToolChoice([]byte(input)))
+		if !json.Valid([]byte(got)) || strings.Contains(got, "tool_choice") {
+			t.Fatalf("normalize(%s) = %s, want tool_choice removed", input, got)
+		}
+	}
+	kept := []string{
+		`{"model":"glm-5","tool_choice":"auto"}`,
+		`{"model":"glm-5","tool_choice":"required"}`,
+		`{"model":"glm-5","tool_choice":{"type":"function","function":{"name":"lookup"}}}`,
+	}
+	for _, input := range kept {
+		got := string(normalizeLobsterAIToolChoice([]byte(input)))
+		if !json.Valid([]byte(got)) || !strings.Contains(got, `"tool_choice"`) {
+			t.Fatalf("normalize(%s) = %s, want tool_choice preserved", input, got)
+		}
+	}
+}
+
+func TestAggregateLobsterAIStreamFallsBackToMessageContent(t *testing.T) {
+	body := `data: {"id":"c6","model":"glm-5","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	aggregated, _, errAggregate := aggregateLobsterAIStream(strings.NewReader(body), "glm-5")
+	if errAggregate != nil {
+		t.Fatalf("aggregateLobsterAIStream: %v", errAggregate)
+	}
+	var decoded struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if errUnmarshal := json.Unmarshal(aggregated, &decoded); errUnmarshal != nil {
+		t.Fatalf("unmarshal: %v", errUnmarshal)
+	}
+	if len(decoded.Choices) != 1 || decoded.Choices[0].Message.Content != "hello" {
+		t.Fatalf("aggregated = %s, want message fallback content", aggregated)
+	}
+}
+
+func TestLobsterAIExecuteStreamSurfacesEventError(t *testing.T) {
+	body := "event: error\ndata: {\"message\":\"免费额度已用完，请升级套餐\"}\n\n"
+	_, streamErr := collectLobsterAIStream(t, body)
+	if streamErr == nil {
+		t.Fatal("ExecuteStream swallowed an event:error frame")
+	}
+	statusValue, ok := streamErr.(interface{ StatusCode() int })
+	if !ok || statusValue.StatusCode() != http.StatusPaymentRequired {
+		t.Fatalf("status = %#v, want 402", streamErr)
+	}
+}
+
+func TestLobsterAIExecutorClassifiesHTTPErrorEnvelope(t *testing.T) {
+	allowLoopbackBaseURLForTest(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":40201,"message":"额度不足"}`))
+	}))
+	defer server.Close()
+
+	executor := NewLobsterAIExecutor(&config.Config{})
+	auth := lobsterAITestAuth(server.URL)
+	req := cliproxyexecutor.Request{
+		Model:   "glm-5",
+		Payload: []byte(`{"model":"glm-5","messages":[{"role":"user","content":"hi"}]}`),
+	}
+	_, errExecute := executor.Execute(context.Background(), auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI})
+	if errExecute == nil {
+		t.Fatal("Execute accepted an upstream business error envelope")
+	}
+	statusValue, ok := errExecute.(interface{ StatusCode() int })
+	if !ok || statusValue.StatusCode() != http.StatusPaymentRequired {
+		t.Fatalf("status = %#v, want 402", errExecute)
+	}
+	if scoped, okScoped := errExecute.(interface{ IsCredentialScoped() bool }); !okScoped || !scoped.IsCredentialScoped() {
+		t.Fatalf("error %T is not credential-scoped", errExecute)
+	}
+}
+
+func TestLobsterAIControlFramesAndToolDisable(t *testing.T) {
+	for _, line := range []string{`data: {"code":0,"message":"success"}`, `data: {"type":"ping"}`, `data: {"error":null}`, `data: {"error":false}`, `data: {"error":""}`} {
+		if err := lobsterAIStreamError([]byte(line), "test"); err != nil {
+			t.Fatalf("%s: %v", line, err)
+		}
+	}
+	if err := lobsterAIStreamErrorWithHint([]byte("data: upstream stopped"), "test", true); err == nil {
+		t.Fatal("lost plain-text event error")
+	}
+	payload := normalizeLobsterAIToolChoice([]byte(`{"model":"test","tool_choice":" NONE ","tools":[{}],"parallel_tool_calls":true}`))
+	if string(payload) != `{"model":"test"}` {
+		t.Fatalf("tool disable: %s", payload)
+	}
+}
+
+func TestLobsterAIMessageKeepsReasoningAndCalls(t *testing.T) {
+	body := `data: {"choices":[{"message":{"role":"assistant","reasoning_content":"plan","tool_calls":[{"id":"a","type":"function","function":{"name":"first","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"second","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
+	got, _, err := aggregateLobsterAIStream(strings.NewReader(body), "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"reasoning_content":"plan"`, `"name":"first"`, `"name":"second"`} {
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("missing %s: %s", want, got)
+		}
+	}
+}
+func TestLobsterAIQuotaClassification(t *testing.T) {
+	hint := 45 * time.Second
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   int
+	}{{429, `{"message":"Minute quota exceeded"}`, 429}, {403, `permission denied`, 403}, {400, "额度不足", 402}, {429, `{"error":{"code":"40201"}}`, 402}} {
+		upstream := helps.UpstreamStatusError{Code: tc.status, Msg: tc.body}.WithRetryAfter(&hint)
+		err := classifyLobsterAIUpstreamError(upstream)
+		got, ok := err.(statusErr)
+		if !ok || got.code != tc.want || got.retryAfter == nil || (tc.want == 429 && *got.retryAfter != hint) {
+			t.Fatalf("%s: %#v", tc.body, err)
+		}
 	}
 }

@@ -496,7 +496,17 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 	}
 }
 
-func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, opts cliproxyexecutor.Options) *cliproxyexecutor.StreamResult {
+func executionResult(authID, provider, model string, auto bool, seq uint64, err error) Result {
+	r := Result{AuthID: authID, Provider: provider, Model: model, IsAuto: auto, Success: err == nil, ExecutionSeq: seq}
+	if err != nil {
+		r.Error = newErrorFromExecution(err)
+		r.CredentialScope = isCredentialScopedError(err)
+		r.RetryAfter = retryAfterFromError(err)
+	}
+	return r
+}
+
+func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, opts cliproxyexecutor.Options, executionSeq uint64) *cliproxyexecutor.StreamResult {
 	out := make(chan cliproxyexecutor.StreamChunk, 16)
 	go func() {
 		defer close(out)
@@ -505,8 +515,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
 			if chunk.Err != nil && !failed {
 				failed = true
-				rerr := newErrorFromExecution(chunk.Err)
-				m.MarkResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: false, Error: rerr, IsAuto: opts.IsAuto})
+				m.MarkResult(ctx, executionResult(auth.ID, provider, resultModel, opts.IsAuto, executionSeq, chunk.Err))
 			}
 			if !forward {
 				return false
@@ -536,7 +545,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 		}
 		if !failed {
-			m.MarkResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: true, IsAuto: opts.IsAuto})
+			m.MarkResult(ctx, executionResult(auth.ID, provider, resultModel, opts.IsAuto, executionSeq, nil))
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}
@@ -554,7 +563,7 @@ func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth
 	if retryAfter == nil {
 		return
 	}
-	result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: false, Error: newErrorFromExecution(err), IsAuto: opts.IsAuto, RetryAfter: retryAfter, ExecutionSeq: executionSeq}
+	result := executionResult(auth.ID, provider, resultModel, opts.IsAuto, executionSeq, err)
 	m.MarkResult(context.WithoutCancel(ctx), result)
 }
 
@@ -576,14 +585,15 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				m.recordCanceledUpstreamCooldown(ctx, auth, provider, resultModel, opts, errStream, executionSeq)
 				return nil, errCtx
 			}
-			rerr := newErrorFromExecution(errStream)
-			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: false, Error: rerr, IsAuto: opts.IsAuto, ExecutionSeq: executionSeq}
-			result.RetryAfter = retryAfterFromError(errStream)
+			result := executionResult(auth.ID, provider, resultModel, opts.IsAuto, executionSeq, errStream)
 			m.MarkResult(ctx, result)
 			if isRequestInvalidError(errStream) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errStream) {
 				return nil, errStream
 			}
 			lastErr = errStream
+			if result.CredentialScope {
+				break
+			}
 			continue
 		}
 
@@ -595,25 +605,22 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				return nil, errCtx
 			}
 			if isRequestInvalidError(bootstrapErr) || cliproxyexecutor.IsUpstreamWebsocketTurnError(bootstrapErr) {
-				rerr := newErrorFromExecution(bootstrapErr)
-				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: false, Error: rerr, IsAuto: opts.IsAuto, ExecutionSeq: executionSeq}
-				result.RetryAfter = retryAfterFromError(bootstrapErr)
+				result := executionResult(auth.ID, provider, resultModel, opts.IsAuto, executionSeq, bootstrapErr)
 				m.MarkResult(ctx, result)
 				discardStreamChunks(streamResult.Chunks)
 				return nil, bootstrapErr
 			}
 			if idx < len(execModels)-1 {
-				rerr := newErrorFromExecution(bootstrapErr)
-				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: false, Error: rerr, IsAuto: opts.IsAuto, ExecutionSeq: executionSeq}
-				result.RetryAfter = retryAfterFromError(bootstrapErr)
+				result := executionResult(auth.ID, provider, resultModel, opts.IsAuto, executionSeq, bootstrapErr)
 				m.MarkResult(ctx, result)
 				discardStreamChunks(streamResult.Chunks)
 				lastErr = bootstrapErr
+				if result.CredentialScope {
+					return nil, newStreamBootstrapError(bootstrapErr, streamResult.Headers)
+				}
 				continue
 			}
-			rerr := newErrorFromExecution(bootstrapErr)
-			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: false, Error: rerr, IsAuto: opts.IsAuto, ExecutionSeq: executionSeq}
-			result.RetryAfter = retryAfterFromError(bootstrapErr)
+			result := executionResult(auth.ID, provider, resultModel, opts.IsAuto, executionSeq, bootstrapErr)
 			m.MarkResult(ctx, result)
 			discardStreamChunks(streamResult.Chunks)
 			return nil, newStreamBootstrapError(bootstrapErr, streamResult.Headers)
@@ -636,7 +643,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			close(closedCh)
 			remaining = closedCh
 		}
-		return m.wrapStreamResult(ctx, auth.Clone(), provider, resultModel, streamResult.Headers, buffered, remaining, opts), nil
+		return m.wrapStreamResult(ctx, auth.Clone(), provider, resultModel, streamResult.Headers, buffered, remaining, opts, executionSeq), nil
 	}
 	if lastErr == nil {
 		lastErr = &Error{Code: "auth_not_found", Message: "no upstream model available"}

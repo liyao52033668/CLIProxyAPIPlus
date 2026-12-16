@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 const (
@@ -30,13 +32,15 @@ const (
 	DefaultServerBaseURL = "https://lobsterai-server.youdao.com"
 	// DefaultPortalURL is the browser portal that renders the login page.
 	DefaultPortalURL = "https://lobsterai.youdao.com/portal"
-	// ClientVersion mirrors the official desktop client release. The upstream
-	// exposes model runtime profiles and thinking-level control only to client
-	// identities it recognizes, so the version is sent verbatim.
-	ClientVersion = "2026.9.18"
+	// ClientVersion is the fallback official desktop client release. The
+	// upstream exposes model runtime profiles, thinking-level control and
+	// client activities only to client identities it recognizes, so the version
+	// is sent verbatim. FetchClientVersion probes the official update endpoint
+	// and keeps this value as the fallback when the probe fails.
+	ClientVersion = "2026.12.11"
 	// ClientCapabilities mirrors the official client capability header.
 	ClientCapabilities = "kimi-k3-agentic-v1,thinking-level-control-v1"
-	// ClientUserAgent mirrors the official client User-Agent.
+	// ClientUserAgent is the fallback official client User-Agent.
 	ClientUserAgent = "LobsterAI/" + ClientVersion
 	// DefaultKeyfrom marks traffic as originating from the official distribution.
 	DefaultKeyfrom = "official"
@@ -95,11 +99,28 @@ func (e *Error) SessionExpired() bool {
 		return true
 	}
 	switch e.Code {
-	case 40100, 40101:
+	case 40100, 40101, -1:
 		return true
 	default:
 		return false
 	}
+}
+
+// StatusCode exposes the failure as an HTTP status for the auth conductor. A
+// session that the upstream rejected must look like a 401 even when the
+// business code arrived inside an HTTP 200 envelope: otherwise the refresh loop
+// treats the credential as recoverable and retries a dead token forever.
+func (e *Error) StatusCode() int {
+	if e == nil {
+		return 0
+	}
+	if e.SessionExpired() {
+		return http.StatusUnauthorized
+	}
+	if e.Status >= 400 {
+		return e.Status
+	}
+	return 0
 }
 
 // TokenPayload is the credential returned by exchange and refresh.
@@ -287,7 +308,18 @@ func (s *Service) FetchUsage(ctx context.Context, accessToken string) (*Usage, e
 
 	quotaData, errQuota := s.getData(ctx, accessToken, "/api/user/quota")
 	if errQuota != nil {
-		return nil, errQuota
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var sessionErr *Error
+		if errors.As(errQuota, &sessionErr) && sessionErr.SessionExpired() {
+			return nil, errQuota
+		}
+		// The cycle-counter endpoint is secondary: it excludes campaign grants
+		// and the ledger total above is authoritative. A failure here must not
+		// discard the balance the profile summary already returned.
+		log.WithError(errQuota).Debug("lobsterai: quota counters unavailable")
+		return usage, nil
 	}
 	var quota struct {
 		FreeCreditsTotal    float64 `json:"freeCreditsTotal"`
@@ -302,7 +334,8 @@ func (s *Service) FetchUsage(ctx context.Context, accessToken string) (*Usage, e
 		SubscriptionStatus  string  `json:"subscriptionStatus"`
 	}
 	if errUnmarshal := json.Unmarshal(quotaData, &quota); errUnmarshal != nil {
-		return nil, fmt.Errorf("lobsterai: parse quota: %w", errUnmarshal)
+		log.WithError(errUnmarshal).Debug("lobsterai: invalid quota counters")
+		return usage, nil
 	}
 	usage.PlanName = strings.TrimSpace(quota.PlanName)
 	usage.Subscription = strings.TrimSpace(quota.SubscriptionStatus)
@@ -420,10 +453,11 @@ func (s *Service) tokenRequest(ctx context.Context, path string, body map[string
 // credential requests. The official client reports its build keyfrom, which is
 // "official" for public releases.
 func keyfromBody() map[string]any {
+	version := currentClientVersion()
 	return map[string]any{
 		"firstKeyfrom":  DefaultKeyfrom,
 		"latestKeyfrom": DefaultKeyfrom,
-		"version":       ClientVersion,
+		"version":       version,
 	}
 }
 
@@ -497,21 +531,28 @@ func (s *Service) doEnvelope(req *http.Request) (json.RawMessage, error) {
 
 // applyClientHeaders sets the client identity headers the upstream expects.
 func applyClientHeaders(header http.Header, accessToken string) {
+	version := currentClientVersion()
 	if token := strings.TrimSpace(accessToken); token != "" {
 		header.Set("Authorization", "Bearer "+token)
 	}
-	header.Set("User-Agent", ClientUserAgent)
+	header.Set("User-Agent", clientUserAgent(version))
 	header.Set("X-LobsterAI-Client-Capabilities", ClientCapabilities)
-	header.Set("X-LobsterAI-Client-Version", ClientVersion)
+	header.Set("X-LobsterAI-Client-Version", version)
 }
 
 // ClientHeaders returns a copy of the client identity headers for executors.
 func ClientHeaders() http.Header {
+	version := currentClientVersion()
 	header := make(http.Header)
-	header.Set("User-Agent", ClientUserAgent)
+	header.Set("User-Agent", clientUserAgent(version))
 	header.Set("X-LobsterAI-Client-Capabilities", ClientCapabilities)
-	header.Set("X-LobsterAI-Client-Version", ClientVersion)
+	header.Set("X-LobsterAI-Client-Version", version)
 	return header
+}
+
+// clientUserAgent renders the User-Agent for a client version.
+func clientUserAgent(version string) string {
+	return "LobsterAI/" + version
 }
 
 // keyfromQuery renders the keyfrom attribution as a query string.
@@ -519,7 +560,7 @@ func keyfromQuery() string {
 	params := url.Values{}
 	params.Set("firstKeyfrom", DefaultKeyfrom)
 	params.Set("latestKeyfrom", DefaultKeyfrom)
-	params.Set("version", ClientVersion)
+	params.Set("version", currentClientVersion())
 	return params.Encode()
 }
 

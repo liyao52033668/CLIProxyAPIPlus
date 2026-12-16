@@ -287,13 +287,22 @@ func TestAntigravityConcurrentRequestsReusePooledConnections(t *testing.T) {
 // TestAntigravityConcurrentRequestsDefaultPoolLimitsToTwo verifies that when pooling is enabled
 // without specifying max-idle-conns-per-host, it defaults to 2 (matching Go's default and official agy).
 func TestAntigravityConcurrentRequestsDefaultPoolLimitsToTwo(t *testing.T) {
-	var mu sync.Mutex
-	remotes := map[string]struct{}{}
+	const (
+		perWave   = 8
+		waves     = 3
+		idleLimit = 2
+	)
+	// Hold all HTTP/1.1 requests open until the entire wave has reached the server.
+	// Otherwise an early response can free a connection for reuse within the same wave.
+	arrived := make(chan string, perWave)
+	release := make(chan struct{}, perWave)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		remotes[r.RemoteAddr] = struct{}{}
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
+		arrived <- r.RemoteAddr
+		select {
+		case <-release:
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
 	}))
 	defer srv.Close()
 
@@ -308,43 +317,65 @@ func TestAntigravityConcurrentRequestsDefaultPoolLimitsToTwo(t *testing.T) {
 	}
 	client := &http.Client{Transport: antigravityHTTP11Transport(auth, http.DefaultTransport.(*http.Transport), poolCfg)}
 
-	const (
-		waves      = 3
-		perWave    = 8
-		totalConns = waves * perWave
-	)
+	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	previous := make(map[string]bool)
 	for wave := 0; wave < waves; wave++ {
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		wg.Add(perWave)
+		done := make(chan error, perWave)
 		for i := 0; i < perWave; i++ {
 			go func() {
-				defer wg.Done()
-				<-start
-				resp, errDo := client.Get(srv.URL)
-				if errDo != nil {
-					t.Error(errDo)
+				req, errNew := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+				if errNew != nil {
+					done <- errNew
 					return
 				}
-				if _, errDrain := io.Copy(io.Discard, resp.Body); errDrain != nil {
-					t.Error(errDrain)
+				resp, errDo := client.Do(req)
+				if errDo != nil {
+					done <- errDo
+					return
 				}
-				if errClose := resp.Body.Close(); errClose != nil {
-					t.Error(errClose)
+				_, errDrain := io.Copy(io.Discard, resp.Body)
+				errClose := resp.Body.Close()
+				if errDrain != nil {
+					done <- errDrain
+					return
 				}
+				done <- errClose
 			}()
 		}
-		close(start)
-		wg.Wait()
-	}
-
-	mu.Lock()
-	distinct := len(remotes)
-	mu.Unlock()
-	// With default limit of 2, only 2 survive each wave, so later waves open new conns: distinct > perWave
-	if distinct <= perWave || distinct > totalConns {
-		t.Fatalf("expected distinct connections between %d and %d for default limit of 2, got %d",
-			perWave+1, totalConns, distinct)
+		current := make(map[string]bool, perWave)
+		reused := 0
+		// Bound the test barrier so an accidental active-connection limit fails promptly.
+		guard := time.After(5 * time.Second)
+		for i := 0; i < perWave; i++ {
+			select {
+			case remote := <-arrived:
+				if previous[remote] {
+					reused++
+				}
+				current[remote] = true
+			case err := <-done:
+				t.Fatalf("wave %d: request ended before barrier: %v", wave+1, err)
+			case <-guard:
+				t.Fatalf("wave %d: only %d of %d requests reached the barrier", wave+1, i, perWave)
+			}
+		}
+		for i := 0; i < perWave; i++ {
+			release <- struct{}{}
+		}
+		for i := 0; i < perWave; i++ {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(current) != perWave {
+			t.Fatalf("wave %d: got %d active connections, want %d", wave+1, len(current), perWave)
+		}
+		if wave > 0 && reused != idleLimit {
+			t.Fatalf("wave %d: reused %d connections, want %d", wave+1, reused, idleLimit)
+		}
+		previous = current
 	}
 }
 

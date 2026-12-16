@@ -149,6 +149,19 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Qoder.PacingMinGapMsValue() != newCfg.Qoder.PacingMinGapMsValue() {
 		changes = append(changes, fmt.Sprintf("qoder.pacing-min-gap-ms: %d -> %d", oldCfg.Qoder.PacingMinGapMsValue(), newCfg.Qoder.PacingMinGapMsValue()))
 	}
+	if oldCfg.Qoder.AutoCheckinEnabled() != newCfg.Qoder.AutoCheckinEnabled() {
+		changes = append(changes, fmt.Sprintf("qoder.auto-checkin: %t -> %t", oldCfg.Qoder.AutoCheckinEnabled(), newCfg.Qoder.AutoCheckinEnabled()))
+	}
+	if oldCfg.Qoder.CheckinTimezone != newCfg.Qoder.CheckinTimezone {
+		changes = append(changes, "qoder.checkin-timezone changed")
+	}
+	// LobsterAI settings.
+	if oldCfg.LobsterAI.CheckinTimezone != newCfg.LobsterAI.CheckinTimezone {
+		changes = append(changes, "lobsterai.checkin-timezone changed")
+	}
+	if oldCfg.LobsterAI.AutoCheckinEnabled() != newCfg.LobsterAI.AutoCheckinEnabled() {
+		changes = append(changes, fmt.Sprintf("lobsterai.auto-checkin: %t -> %t", oldCfg.LobsterAI.AutoCheckinEnabled(), newCfg.LobsterAI.AutoCheckinEnabled()))
+	}
 
 	if oldCfg.Routing.Strategy != newCfg.Routing.Strategy {
 		changes = append(changes, fmt.Sprintf("routing.strategy: %s -> %s", oldCfg.Routing.Strategy, newCfg.Routing.Strategy))

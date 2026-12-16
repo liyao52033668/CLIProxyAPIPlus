@@ -162,6 +162,9 @@ type Config struct {
 	// Qoder configures provider-wide Qoder request behavior.
 	Qoder QoderConfig `yaml:"qoder" json:"qoder"`
 
+	// LobsterAI configures provider-wide LobsterAI request behavior.
+	LobsterAI LobsterAIConfig `yaml:"lobsterai" json:"lobsterai"`
+
 	// GeminiKey defines Gemini API key configurations with optional routing overrides.
 	GeminiKey []GeminiKey `yaml:"gemini-api-key" json:"gemini-api-key"`
 
@@ -385,6 +388,8 @@ type CodeBuddyAIConfig struct {
 
 // QoderConfig configures provider-wide Qoder request behavior.
 type QoderConfig struct {
+	// CheckinTimezone selects the IANA reset timezone; empty uses local time.
+	CheckinTimezone string `yaml:"checkin-timezone,omitempty" json:"checkin-timezone,omitempty"`
 	// IdentityGuard neutralizes the third-party agent identity sentences that
 	// Qoder's upstream gateway hard-rejects with an embedded 10605 queue
 	// envelope (see helps.NeutralizeQoderIdentityMessages). Only the matched
@@ -423,6 +428,15 @@ type QoderConfig struct {
 	// PacingMinGapMs enforces a minimum gap between request starts per credential.
 	// 0 disables pacing. Defaults to 0.
 	PacingMinGapMs *int `yaml:"pacing-min-gap-ms,omitempty" json:"pacing-min-gap-ms,omitempty"`
+	// AutoCheckin enables the daily background sweep that claims every claimable
+	// Qoder campaign reward for all Qoder credentials. Defaults to false.
+	AutoCheckin *bool `yaml:"auto-checkin,omitempty" json:"auto-checkin,omitempty"`
+}
+
+// AutoCheckinEnabled reports whether the daily Qoder campaign check-in sweep is
+// enabled. Unset defaults to false so existing installations are unaffected.
+func (c QoderConfig) AutoCheckinEnabled() bool {
+	return c.AutoCheckin != nil && *c.AutoCheckin
 }
 
 // IdentityGuardEnabled reports whether outbound identity sentences should be
@@ -538,6 +552,22 @@ func (c QoderConfig) PacingMinGapMsValue() int {
 		return 0
 	}
 	return *c.PacingMinGapMs
+}
+
+// LobsterAIConfig configures provider-wide LobsterAI behavior.
+type LobsterAIConfig struct {
+	// CheckinTimezone selects the IANA reset timezone; empty uses local time.
+	CheckinTimezone string `yaml:"checkin-timezone,omitempty" json:"checkin-timezone,omitempty"`
+	// AutoCheckin enables the daily background sweep that claims the daily
+	// LobsterAI check-in reward for all LobsterAI credentials. Defaults to
+	// false so existing installations keep the manual-only behavior.
+	AutoCheckin *bool `yaml:"auto-checkin,omitempty" json:"auto-checkin,omitempty"`
+}
+
+// AutoCheckinEnabled reports whether the daily LobsterAI check-in sweep is
+// enabled. Unset defaults to false so automatic claims stay opt-in.
+func (c LobsterAIConfig) AutoCheckinEnabled() bool {
+	return c.AutoCheckin != nil && *c.AutoCheckin
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.

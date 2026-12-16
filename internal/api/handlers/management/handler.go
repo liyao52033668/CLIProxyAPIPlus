@@ -48,6 +48,8 @@ const attemptMaxIdleTime = 2 * time.Hour
 
 // Handler aggregates config reference, persistence path and helpers.
 type Handler struct {
+	qoderDaily, lobsterDaily dailyCheckins
+
 	cfg                      *config.Config
 	configFilePath           string
 	mu                       sync.Mutex
@@ -250,7 +252,24 @@ func (h *Handler) configSnapshot() *config.Config {
 }
 
 // SetAuthManager updates the auth manager reference used by management endpoints.
-func (h *Handler) SetAuthManager(manager *coreauth.Manager) { h.authManager = manager }
+func (h *Handler) SetAuthManager(manager *coreauth.Manager) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.authManager != manager {
+		h.authManager = manager
+	}
+}
+func (h *Handler) authManagerSnapshot() *coreauth.Manager {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.authManager
+}
 
 // SetSDKAuthManager updates the SDK auth manager reference used for provider listing.
 func (h *Handler) SetSDKAuthManager(manager *sdkAuth.Manager) { h.sdkAuthManager = manager }

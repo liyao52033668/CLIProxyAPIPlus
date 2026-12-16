@@ -552,3 +552,25 @@ func TestTrimStrings(t *testing.T) {
 		t.Fatalf("unexpected trimmed strings: %v", out)
 	}
 }
+
+func TestAutoCheckinConfigDiff(t *testing.T) {
+	before, after := &config.Config{}, &config.Config{}
+	enabled := true
+	after.Qoder.AutoCheckin = &enabled
+	after.LobsterAI.AutoCheckin = &enabled
+	after.Qoder.CheckinTimezone = "UTC"
+	after.LobsterAI.CheckinTimezone = "UTC"
+	changes := BuildConfigChangeDetails(before, after)
+	for _, want := range []string{"qoder.auto-checkin: false -> true", "lobsterai.auto-checkin: false -> true", "qoder.checkin-timezone changed", "lobsterai.checkin-timezone changed"} {
+		found := false
+		for _, line := range changes {
+			if line == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing %s from %v", want, changes)
+		}
+	}
+}
