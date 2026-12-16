@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -1252,6 +1253,10 @@ type OpenAICompatibility struct {
 	// BaseURL is the base URL for the external OpenAI-compatible API endpoint.
 	BaseURL string `yaml:"base-url" json:"base-url"`
 
+	// ProxyURL optionally overrides the global proxy for this provider.
+	// Per-API-key proxy-url entries take precedence over this value.
+	ProxyURL string `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
+
 	// APIKeyEntries defines API keys with optional per-key proxy configuration.
 	APIKeyEntries []OpenAICompatibilityAPIKey `yaml:"api-key-entries,omitempty" json:"api-key-entries,omitempty"`
 
@@ -1294,8 +1299,34 @@ type OpenAICompatibilityAPIKey struct {
 	// APIKey is the authentication key for accessing the external API services.
 	APIKey string `yaml:"api-key" json:"api-key"`
 
-	// ProxyURL overrides the global proxy setting for this API key if provided.
+	// ProxyURL overrides the provider and global proxy settings for this key.
 	ProxyURL string `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
+}
+
+// EffectiveProxyURL resolves a key override before the provider default.
+// An empty result leaves proxy selection to the global configuration.
+func (key OpenAICompatibilityAPIKey) EffectiveProxyURL(providerProxy string) string {
+	if proxy := strings.TrimSpace(key.ProxyURL); proxy != "" {
+		return proxy
+	}
+	return strings.TrimSpace(providerProxy)
+}
+
+// NormalizeConnection normalizes connection fields without modifying shared key entries.
+func (e *OpenAICompatibility) NormalizeConnection() {
+	if e == nil {
+		return
+	}
+	e.BaseURL = strings.TrimSpace(e.BaseURL)
+	e.ProxyURL = strings.TrimSpace(e.ProxyURL)
+	e.ModelsFetchURL = strings.TrimSpace(e.ModelsFetchURL)
+	e.Headers = NormalizeHeaders(e.Headers)
+	e.APIKeyEntries = slices.Clone(e.APIKeyEntries)
+	for j := range e.APIKeyEntries {
+		key := &e.APIKeyEntries[j]
+		key.APIKey = strings.TrimSpace(key.APIKey)
+		key.ProxyURL = strings.TrimSpace(key.ProxyURL)
+	}
 }
 
 // OpenAICompatibilityModel represents a model configuration for OpenAI compatibility,
@@ -1787,13 +1818,12 @@ func (cfg *Config) SanitizeOpenAICompatibility() {
 		e := cfg.OpenAICompatibility[i]
 		e.Name = strings.TrimSpace(e.Name)
 		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
-		e.ModelsFetchURL = strings.TrimSpace(e.ModelsFetchURL)
-		e.Headers = NormalizeHeaders(e.Headers)
-		if e.BaseURL == "" {
+
+		if strings.TrimSpace(e.BaseURL) == "" {
 			// Skip providers with no base-url; treated as removed
 			continue
 		}
+		e.NormalizeConnection()
 		out = append(out, e)
 	}
 	cfg.OpenAICompatibility = out

@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1171,24 +1172,7 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth) http.RoundTripper {
 }
 
 func (h *Handler) apiCallTransportWithMode(auth *coreauth.Auth) (http.RoundTripper, bool) {
-	cfg := h.configSnapshot()
-	var proxyCandidates []string
-	if auth != nil {
-		if proxyStr := strings.TrimSpace(auth.ProxyURL); proxyStr != "" {
-			proxyCandidates = append(proxyCandidates, proxyStr)
-		}
-		if cfg != nil {
-			if proxyStr := strings.TrimSpace(proxyURLFromAPIKeyConfig(cfg, auth)); proxyStr != "" {
-				proxyCandidates = append(proxyCandidates, proxyStr)
-			}
-		}
-	}
-	if cfg != nil {
-		if proxyStr := strings.TrimSpace(cfg.ProxyURL); proxyStr != "" {
-			proxyCandidates = append(proxyCandidates, proxyStr)
-		}
-	}
-
+	proxyCandidates := h.apiCallProxyCandidates(auth)
 	for _, proxyStr := range proxyCandidates {
 		setting, errParse := proxyutil.Parse(proxyStr)
 		if errParse != nil {
@@ -1206,6 +1190,32 @@ func (h *Handler) apiCallTransportWithMode(auth *coreauth.Auth) (http.RoundTripp
 
 	// Return default transport without proxy
 	return proxyutil.NewDirectTransport(), false
+}
+
+// Copy only proxy strings under the config lock. Transport construction does not hold it.
+func (h *Handler) apiCallProxyCandidates(auth *coreauth.Auth) []string {
+	candidates := make([]string, 0, 4)
+	add := func(raw string) {
+		if proxy := strings.TrimSpace(raw); proxy != "" && !slices.Contains(candidates, proxy) {
+			candidates = append(candidates, proxy)
+		}
+	}
+	if auth != nil {
+		add(auth.ProxyURL)
+	}
+	if h == nil {
+		return candidates
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg == nil {
+		return candidates
+	}
+	primary, fallback := apiKeyConfigProxies(h.cfg, auth)
+	add(primary)
+	add(fallback)
+	add(h.cfg.ProxyURL)
+	return candidates
 }
 
 type apiKeyConfigEntry interface {
@@ -1253,79 +1263,114 @@ func resolveAPIKeyConfig[T apiKeyConfigEntry](entries []T, auth *coreauth.Auth) 
 }
 
 func proxyURLFromAPIKeyConfig(cfg *config.Config, auth *coreauth.Auth) string {
+	primary, _ := apiKeyConfigProxies(cfg, auth)
+	return primary
+}
+
+func apiKeyConfigProxies(cfg *config.Config, auth *coreauth.Auth) (string, string) {
 	if cfg == nil || auth == nil {
-		return ""
+		return "", ""
 	}
-	authKind, authAccount := auth.AccountInfo()
-	if !strings.EqualFold(strings.TrimSpace(authKind), "api_key") {
-		return ""
+	kind, account := auth.AccountInfo()
+	isKey := strings.EqualFold(strings.TrimSpace(kind), "api_key")
+	name := strings.TrimSpace(auth.Attributes["compat_name"])
+	if name != "" || strings.EqualFold(strings.TrimSpace(auth.Provider), "openai-compatibility") {
+		if !isKey && kind != "" {
+			return "", ""
+		}
+		return openAICompatProxies(cfg, auth, account, auth.Attributes["provider_key"], name)
 	}
-
-	attrs := auth.Attributes
-	compatName := ""
-	providerKey := ""
-	if len(attrs) > 0 {
-		compatName = strings.TrimSpace(attrs["compat_name"])
-		providerKey = strings.TrimSpace(attrs["provider_key"])
+	if !isKey {
+		return "", ""
 	}
-	if compatName != "" || strings.EqualFold(strings.TrimSpace(auth.Provider), "openai-compatibility") {
-		return resolveOpenAICompatAPIKeyProxyURL(cfg, auth, strings.TrimSpace(authAccount), providerKey, compatName)
-	}
-
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
 	case "gemini":
 		if entry := resolveAPIKeyConfig(cfg.GeminiKey, auth); entry != nil {
-			return strings.TrimSpace(entry.ProxyURL)
+			return strings.TrimSpace(entry.ProxyURL), ""
 		}
 	case "claude":
 		if entry := resolveAPIKeyConfig(cfg.ClaudeKey, auth); entry != nil {
-			return strings.TrimSpace(entry.ProxyURL)
+			return strings.TrimSpace(entry.ProxyURL), ""
 		}
 	case "codex":
 		if entry := resolveAPIKeyConfig(cfg.CodexKey, auth); entry != nil {
-			return strings.TrimSpace(entry.ProxyURL)
+			return strings.TrimSpace(entry.ProxyURL), ""
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func resolveOpenAICompatAPIKeyProxyURL(cfg *config.Config, auth *coreauth.Auth, apiKey, providerKey, compatName string) string {
+	primary, _ := openAICompatProxies(cfg, auth, apiKey, providerKey, compatName)
+	return primary
+}
+
+// Only the scheme and host are case insensitive. Paths can select different routes.
+func sameCompatEndpoint(a, b string) bool {
+	if a == b {
+		return true
+	}
+	left, errLeft := url.Parse(a)
+	right, errRight := url.Parse(b)
+	if errLeft != nil || errRight != nil || left.Host == "" || !strings.EqualFold(left.Host, right.Host) || !strings.EqualFold(left.Scheme, right.Scheme) {
+		return false
+	}
+	left.Host, left.Scheme = right.Host, right.Scheme
+	return left.String() == right.String()
+}
+
+func openAICompatProxies(cfg *config.Config, auth *coreauth.Auth, apiKey, providerKey, compatName string) (string, string) {
 	if cfg == nil || auth == nil {
-		return ""
+		return "", ""
 	}
 	apiKey = strings.TrimSpace(apiKey)
-	if apiKey == "" {
-		return ""
+	name := strings.TrimSpace(compatName)
+	if name == "" {
+		name = strings.TrimSpace(providerKey)
 	}
-	candidates := make([]string, 0, 3)
-	if v := strings.TrimSpace(compatName); v != "" {
-		candidates = append(candidates, v)
+	if name == "" {
+		name = strings.TrimSpace(auth.Provider)
 	}
-	if v := strings.TrimSpace(providerKey); v != "" {
-		candidates = append(candidates, v)
+	base := strings.TrimSpace(auth.Attributes["base_url"])
+	var matched bool
+	var primary, fallback string
+	// Never guess between conflicting routes, including their fallback proxies.
+	match := func(proxy, provider string) bool {
+		if !matched {
+			primary, fallback, matched = proxy, provider, true
+			return true
+		}
+		if fallback != provider {
+			fallback = ""
+		}
+		return primary == proxy
 	}
-	if v := strings.TrimSpace(auth.Provider); v != "" {
-		candidates = append(candidates, v)
-	}
-
 	for i := range cfg.OpenAICompatibility {
 		compat := &cfg.OpenAICompatibility[i]
-		if compat.Disabled {
+		if compat.Disabled || (base != "" && !sameCompatEndpoint(strings.TrimSpace(compat.BaseURL), base)) {
 			continue
 		}
-		for _, candidate := range candidates {
-			if candidate != "" && strings.EqualFold(strings.TrimSpace(candidate), compat.Name) {
-				for j := range compat.APIKeyEntries {
-					entry := &compat.APIKeyEntries[j]
-					if strings.EqualFold(strings.TrimSpace(entry.APIKey), apiKey) {
-						return strings.TrimSpace(entry.ProxyURL)
-					}
-				}
-				return ""
+		provider := strings.TrimSpace(compat.Name)
+		if provider == "" {
+			provider = "openai-compatibility"
+		}
+		if !strings.EqualFold(name, provider) {
+			continue
+		}
+		proxy := strings.TrimSpace(compat.ProxyURL)
+		if apiKey == "" {
+			if len(compat.APIKeyEntries) == 0 && !match(proxy, "") {
+				return "", ""
+			}
+			continue
+		}
+		for _, entry := range compat.APIKeyEntries {
+			if strings.TrimSpace(entry.APIKey) == apiKey && !match(entry.EffectiveProxyURL(proxy), proxy) {
+				return "", ""
 			}
 		}
 	}
-	return ""
+	return primary, fallback
 }
 
 func buildProxyTransport(proxyStr string) *http.Transport {

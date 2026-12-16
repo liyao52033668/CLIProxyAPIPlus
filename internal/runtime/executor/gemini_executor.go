@@ -519,7 +519,6 @@ func runGeminiSSEStream(ctx context.Context, sc geminiSSEStreamConfig) <-chan cl
 		if !emitTranslatedPayload([]byte("[DONE]")) {
 			return
 		}
-		sc.reporter.EnsurePublished(ctx)
 	}()
 	return out
 }

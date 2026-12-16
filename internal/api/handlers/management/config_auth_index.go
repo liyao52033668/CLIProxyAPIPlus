@@ -1,7 +1,6 @@
 package management
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
@@ -38,9 +37,11 @@ type openAICompatibilityWithAuthIndex struct {
 	Name                  string                                   `json:"name"`
 	Priority              int                                      `json:"priority,omitempty"`
 	Disabled              bool                                     `json:"disabled"`
+	DisableCooling        bool                                     `json:"disable-cooling,omitempty"`
 	UpdatedAt             *time.Time                               `json:"updated-at,omitempty"`
 	Prefix                string                                   `json:"prefix,omitempty"`
 	BaseURL               string                                   `json:"base-url"`
+	ProxyURL              string                                   `json:"proxy-url,omitempty"`
 	ModelsFetchURL        string                                   `json:"models-fetch-url,omitempty"`
 	APIKeyEntries         []openAICompatibilityAPIKeyWithAuthIndex `json:"api-key-entries,omitempty"`
 	Models                []config.OpenAICompatibilityModel        `json:"models,omitempty"`
@@ -215,19 +216,15 @@ func (h *Handler) openAICompatibilityWithAuthIndex() []openAICompatibilityWithAu
 	idGen := synthesizer.NewStableIDGenerator()
 	for i := range normalized {
 		entry := normalized[i]
-		providerName := strings.ToLower(strings.TrimSpace(entry.Name))
-		if providerName == "" {
-			providerName = "openai-compatibility"
-		}
-		idKind := fmt.Sprintf("openai-compatibility:%s", providerName)
-
 		response := openAICompatibilityWithAuthIndex{
 			Name:                  entry.Name,
 			Priority:              entry.Priority,
 			Disabled:              entry.Disabled,
+			DisableCooling:        entry.DisableCooling,
 			UpdatedAt:             entry.UpdatedAt,
 			Prefix:                entry.Prefix,
 			BaseURL:               entry.BaseURL,
+			ProxyURL:              entry.ProxyURL,
 			ModelsFetchURL:        entry.ModelsFetchURL,
 			Models:                entry.Models,
 			Headers:               entry.Headers,
@@ -239,13 +236,13 @@ func (h *Handler) openAICompatibilityWithAuthIndex() []openAICompatibilityWithAu
 			QuotaDivisor:          entry.QuotaDivisor,
 		}
 		if len(entry.APIKeyEntries) == 0 {
-			id, _ := idGen.Next(idKind, entry.BaseURL)
+			id, _ := idGen.OpenAICompatID(&entry, nil)
 			response.AuthIndex = liveIndexByID[id]
 		} else {
 			response.APIKeyEntries = make([]openAICompatibilityAPIKeyWithAuthIndex, len(entry.APIKeyEntries))
 			for j := range entry.APIKeyEntries {
 				apiKeyEntry := entry.APIKeyEntries[j]
-				id, _ := idGen.Next(idKind, apiKeyEntry.APIKey, entry.BaseURL, apiKeyEntry.ProxyURL)
+				id, _ := idGen.OpenAICompatID(&entry, &apiKeyEntry)
 				response.APIKeyEntries[j] = openAICompatibilityAPIKeyWithAuthIndex{
 					OpenAICompatibilityAPIKey: apiKeyEntry,
 					AuthIndex:                 liveIndexByID[id],

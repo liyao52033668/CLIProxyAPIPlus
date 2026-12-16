@@ -7,6 +7,7 @@ import (
 
 	btauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/bt"
 	kiroauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/kiro"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/watcher/diff"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -222,6 +223,27 @@ func (s *ConfigSynthesizer) synthesizeCodexKeys(ctx *SynthesisContext) []*coreau
 	return out
 }
 
+func compatProviderName(name string) string {
+	if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
+		return name
+	}
+	return "openai-compatibility"
+}
+
+// OpenAICompatID preserves the original ID inputs: an inherited proxy is mutable
+// provider configuration, while explicit key routes retain their legacy IDs.
+// Disabled entries must not consume a duplicate counter in the management view.
+func (g *StableIDGenerator) OpenAICompatID(provider *config.OpenAICompatibility, key *config.OpenAICompatibilityAPIKey) (string, string) {
+	if provider == nil || provider.Disabled {
+		return "", ""
+	}
+	kind := "openai-compatibility:" + compatProviderName(provider.Name)
+	if key == nil {
+		return g.Next(kind, provider.BaseURL)
+	}
+	return g.Next(kind, key.APIKey, provider.BaseURL, key.ProxyURL)
+}
+
 // synthesizeOpenAICompat creates Auth entries for OpenAI-compatible providers.
 func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*coreauth.Auth {
 	cfg := ctx.Config
@@ -229,102 +251,62 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 	idGen := ctx.IDGenerator
 
 	out := make([]*coreauth.Auth, 0)
+	type credential struct{ base, key string }
+	counts := make(map[credential]int)
 	for i := range cfg.OpenAICompatibility {
 		compat := &cfg.OpenAICompatibility[i]
 		if compat.Disabled {
 			continue
 		}
-		prefix := strings.TrimSpace(compat.Prefix)
-		providerName := strings.ToLower(strings.TrimSpace(compat.Name))
-		if providerName == "" {
-			providerName = "openai-compatibility"
-		}
+		providerName := compatProviderName(compat.Name)
 		base := strings.TrimSpace(compat.BaseURL)
-		disableCooling := compat.DisableCooling
-
-		// Handle new APIKeyEntries format (preferred)
-		createdEntries := 0
-		for j := range compat.APIKeyEntries {
-			entry := &compat.APIKeyEntries[j]
-			key := strings.TrimSpace(entry.APIKey)
-			proxyURL := strings.TrimSpace(entry.ProxyURL)
-			idKind := fmt.Sprintf("openai-compatibility:%s", providerName)
-			id, token := idGen.Next(idKind, key, base, proxyURL)
+		modelsHash := diff.ComputeOpenAICompatModelsHash(compat.Models)
+		// A keyless provider still contributes one route.
+		for j := range max(1, len(compat.APIKeyEntries)) {
+			var entry *config.OpenAICompatibilityAPIKey
+			key := ""
+			proxyURL := strings.TrimSpace(compat.ProxyURL)
+			if len(compat.APIKeyEntries) != 0 {
+				entry = &compat.APIKeyEntries[j]
+				key = strings.TrimSpace(entry.APIKey)
+				proxyURL = entry.EffectiveProxyURL(proxyURL)
+			}
+			id, token := idGen.OpenAICompatID(compat, entry)
 			attrs := map[string]string{
 				"source":       fmt.Sprintf("config:%s[%s]", providerName, token),
 				"base_url":     base,
 				"compat_name":  compat.Name,
 				"provider_key": providerName,
-			}
-			metadata := map[string]any{}
-			if disableCooling {
-				metadata["disable_cooling"] = true
 			}
 			if compat.Priority != 0 {
 				attrs["priority"] = strconv.Itoa(compat.Priority)
 			}
 			if key != "" {
 				attrs["api_key"] = key
+				counts[credential{base, key}]++
 			}
-			if hash := diff.ComputeOpenAICompatModelsHash(compat.Models); hash != "" {
-				attrs["models_hash"] = hash
-			}
-			addConfigHeadersToAttrs(compat.Headers, attrs)
-			a := &coreauth.Auth{
-				ID:         id,
-				Provider:   providerName,
-				Label:      compat.Name,
-				Prefix:     prefix,
-				Status:     coreauth.StatusActive,
-				ProxyURL:   proxyURL,
-				Attributes: attrs,
-				Metadata:   metadata,
-				CreatedAt:  now,
-				UpdatedAt:  now,
-			}
-			if len(a.Metadata) == 0 {
-				a.Metadata = nil
-			}
-			out = append(out, a)
-			createdEntries++
-		}
-		// Fallback: create entry without API key if no APIKeyEntries
-		if createdEntries == 0 {
-			idKind := fmt.Sprintf("openai-compatibility:%s", providerName)
-			id, token := idGen.Next(idKind, base)
-			attrs := map[string]string{
-				"source":       fmt.Sprintf("config:%s[%s]", providerName, token),
-				"base_url":     base,
-				"compat_name":  compat.Name,
-				"provider_key": providerName,
-			}
-			metadata := map[string]any{}
-			if disableCooling {
-				metadata["disable_cooling"] = true
-			}
-			if compat.Priority != 0 {
-				attrs["priority"] = strconv.Itoa(compat.Priority)
-			}
-			if hash := diff.ComputeOpenAICompatModelsHash(compat.Models); hash != "" {
-				attrs["models_hash"] = hash
+			if modelsHash != "" {
+				attrs["models_hash"] = modelsHash
 			}
 			addConfigHeadersToAttrs(compat.Headers, attrs)
 			a := &coreauth.Auth{
-				ID:         id,
-				Provider:   providerName,
-				Label:      compat.Name,
-				Prefix:     prefix,
-				Status:     coreauth.StatusActive,
-				Attributes: attrs,
-				Metadata:   metadata,
-				CreatedAt:  now,
-				UpdatedAt:  now,
+				ID: id, Provider: providerName, Label: compat.Name, Prefix: strings.TrimSpace(compat.Prefix),
+				Status: coreauth.StatusActive, ProxyURL: proxyURL, Attributes: attrs,
+				CreatedAt: now, UpdatedAt: now,
 			}
-			if len(a.Metadata) == 0 {
-				a.Metadata = nil
+			if compat.DisableCooling {
+				a.Metadata = map[string]any{"disable_cooling": true}
 			}
 			out = append(out, a)
 		}
+	}
+	// Only ambiguous base/key pairs need a route-specific index. Assign it before
+	// manager updates so a previously cached index cannot survive a group change.
+	for _, a := range out {
+		if counts[credential{a.Attributes["base_url"], a.Attributes["api_key"]}] > 1 {
+			a.Attributes["compat_index_by_id"] = "true"
+		}
+		a.EnsureIndex()
 	}
 	return out
 }

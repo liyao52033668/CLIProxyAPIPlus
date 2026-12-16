@@ -205,6 +205,7 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 	}
 	headers = tmpReq.Header
 
+	var streamUsage helps.StreamUsageBuffer
 	var body []byte
 	var respHeaders http.Header
 	if anonymousLane {
@@ -222,49 +223,7 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		defer helps.CloseResponseBody(e.Identifier(), httpResp.Body)
 		respHeaders = httpResp.Header.Clone()
 
-		aggregator := newOpenAIChatStreamAggregator(baseModel)
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			if detail, ok := helps.ParseOpenAIStreamUsage(line); ok {
-				reporter.Publish(ctx, detail)
-			}
-			trimmedLine := bytes.TrimSpace(line)
-			if len(trimmedLine) == 0 {
-				continue
-			}
-			if !bytes.HasPrefix(trimmedLine, []byte("data:")) {
-				if bytes.HasPrefix(trimmedLine, []byte("{")) || bytes.HasPrefix(trimmedLine, []byte("[")) {
-					streamErr := statusErr{code: http.StatusBadGateway, msg: string(trimmedLine)}
-					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-					reporter.PublishFailure(ctx, streamErr)
-					return resp, streamErr
-				}
-				continue
-			}
-			data := bytes.TrimSpace(trimmedLine[len("data:"):])
-			if bytes.Equal(data, []byte("[DONE]")) {
-				break
-			}
-			if errAdd := aggregator.Add(data); errAdd != nil {
-				helps.RecordAPIResponseError(ctx, e.cfg, errAdd)
-				reporter.PublishFailure(ctx, errAdd)
-				return resp, errAdd
-			}
-		}
-		if errScan := scanner.Err(); errScan != nil {
-			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.PublishFailure(ctx, errScan)
-			return resp, errScan
-		}
-		body, err = aggregator.Build()
-		if err != nil {
-			helps.RecordAPIResponseError(ctx, e.cfg, err)
-			reporter.PublishFailure(ctx, err)
-			return resp, err
-		}
+		body, err = e.aggregateChatStream(ctx, httpResp, baseModel, reporter, &streamUsage)
 	} else {
 		_, responseBody, responseHeaders, errDo := helps.DoJSON(ctx, e.cfg, helps.UpstreamRequest{
 			Provider: e.Identifier(),
@@ -288,7 +247,9 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		cacheOpenAICompatReasoningTurns(ctx, helps.CaptureOpenAICompatReasoningResponse(body))
 	}
 	reporter.ObserveResponseModel(body)
-	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+	if !streamUsage.Publish(ctx, reporter) {
+		reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+	}
 	// Ensure we at least record the request even if upstream doesn't return usage
 	reporter.EnsurePublished(ctx)
 	// Translate response back to source format when needed
@@ -296,6 +257,58 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 	out := sdktranslator.TranslateNonStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, body, &param)
 	resp = cliproxyexecutor.Response{Payload: out, Headers: respHeaders}
 	return resp, nil
+}
+
+// Keep the latest usage until aggregation succeeds or an upstream error wins.
+func (e *OpenAICompatExecutor) aggregateChatStream(ctx context.Context, httpResp *http.Response, baseModel string, reporter *helps.UsageReporter, streamUsage *helps.StreamUsageBuffer) ([]byte, error) {
+	aggregator := newOpenAIChatStreamAggregator(baseModel)
+	scanner := bufio.NewScanner(httpResp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+		reporter.ObserveResponseModel(line)
+		streamUsage.ObserveOpenAIStream(line)
+		trimmedLine := bytes.TrimSpace(line)
+		if len(trimmedLine) == 0 {
+			continue
+		}
+		if !bytes.HasPrefix(trimmedLine, []byte("data:")) {
+			if bytes.HasPrefix(trimmedLine, []byte(":")) || bytes.HasPrefix(trimmedLine, []byte("event:")) ||
+				bytes.HasPrefix(trimmedLine, []byte("id:")) || bytes.HasPrefix(trimmedLine, []byte("retry:")) {
+				continue
+			}
+			if bytes.HasPrefix(trimmedLine, []byte("{")) || bytes.HasPrefix(trimmedLine, []byte("[")) {
+				streamErr := statusErr{code: http.StatusBadGateway, msg: string(trimmedLine)}
+				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+				streamUsage.PublishFailure(ctx, reporter, streamErr)
+				return nil, streamErr
+			}
+			continue
+		}
+		data := bytes.TrimSpace(trimmedLine[len("data:"):])
+		if bytes.Equal(data, []byte("[DONE]")) {
+			break
+		}
+		if errAdd := aggregator.Add(data); errAdd != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, errAdd)
+			streamUsage.PublishFailure(ctx, reporter, errAdd)
+			return nil, errAdd
+		}
+	}
+	if errScan := scanner.Err(); errScan != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, errScan)
+		streamUsage.PublishFailure(ctx, reporter, errScan)
+		return nil, errScan
+	}
+
+	body, err := aggregator.Build()
+	if err != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
+		streamUsage.PublishFailure(ctx, reporter, err)
+		return nil, err
+	}
+	return body, nil
 }
 
 func (e *OpenAICompatExecutor) executeChatCompletionsViaForcedStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
@@ -368,59 +381,17 @@ func (e *OpenAICompatExecutor) executeChatCompletionsViaForcedStream(ctx context
 	}
 	defer helps.CloseResponseBody(e.Identifier(), httpResp.Body)
 
-	aggregator := newOpenAIChatStreamAggregator(baseModel)
-	scanner := bufio.NewScanner(httpResp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-		reporter.ObserveResponseModel(line)
-		if detail, ok := helps.ParseOpenAIStreamUsage(line); ok {
-			reporter.Publish(ctx, detail)
-		}
-		trimmedLine := bytes.TrimSpace(line)
-		if len(trimmedLine) == 0 {
-			continue
-		}
-		if !bytes.HasPrefix(trimmedLine, []byte("data:")) {
-			if bytes.HasPrefix(trimmedLine, []byte(":")) || bytes.HasPrefix(trimmedLine, []byte("event:")) ||
-				bytes.HasPrefix(trimmedLine, []byte("id:")) || bytes.HasPrefix(trimmedLine, []byte("retry:")) {
-				continue
-			}
-			if bytes.HasPrefix(trimmedLine, []byte("{")) || bytes.HasPrefix(trimmedLine, []byte("[")) {
-				streamErr := statusErr{code: http.StatusBadGateway, msg: string(trimmedLine)}
-				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-				reporter.PublishFailure(ctx, streamErr)
-				return resp, streamErr
-			}
-			continue
-		}
-		data := bytes.TrimSpace(trimmedLine[len("data:"):])
-		if bytes.Equal(data, []byte("[DONE]")) {
-			break
-		}
-		if errAdd := aggregator.Add(data); errAdd != nil {
-			helps.RecordAPIResponseError(ctx, e.cfg, errAdd)
-			reporter.PublishFailure(ctx, errAdd)
-			return resp, errAdd
-		}
-	}
-	if errScan := scanner.Err(); errScan != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errScan)
-		reporter.PublishFailure(ctx, errScan)
-		return resp, errScan
-	}
-
-	body, err := aggregator.Build()
+	var streamUsage helps.StreamUsageBuffer
+	body, err := e.aggregateChatStream(ctx, httpResp, baseModel, reporter, &streamUsage)
 	if err != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, err)
-		reporter.PublishFailure(ctx, err)
 		return resp, err
 	}
 	body = normalizeOpenAICompatThinkingResponse(body)
 	cacheOpenAICompatReasoningTurns(ctx, helps.CaptureOpenAICompatReasoningResponse(body))
 	helps.AppendAPIResponseChunk(ctx, e.cfg, body)
-	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+	if !streamUsage.Publish(ctx, reporter) {
+		reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+	}
 	reporter.EnsurePublished(ctx)
 	var param any
 	out := sdktranslator.TranslateNonStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, body, &param)
@@ -586,10 +557,18 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 	out := make(chan cliproxyexecutor.StreamChunk, 16)
 	go func() {
 		defer close(out)
+		// Flush buffered usage before the zero-usage fallback runs.
 		defer reporter.EnsurePublished(ctx)
 		defer helps.CloseResponseBody(e.Identifier(), httpResp.Body)
 		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
+		var terminalDelivered bool
+		defer func() {
+			if errContext := ctx.Err(); errContext != nil && !terminalDelivered {
+				streamUsage.PublishFailure(ctx, reporter, errContext)
+				return
+			}
+			streamUsage.Publish(ctx, reporter)
+		}()
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(make([]byte, 0, 64*1024), streamScannerBuffer)
 		var param any
@@ -602,6 +581,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 			for i := range chunks {
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
+					if helps.IsGeminiTerminalStreamChunk(chunks[i]) {
+						terminalDelivered = true
+					}
 				case <-ctx.Done():
 					return false
 				}
@@ -625,7 +607,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 				if bytes.HasPrefix(trimmedLine, []byte("{")) || bytes.HasPrefix(trimmedLine, []byte("[")) {
 					streamErr := statusErr{code: http.StatusBadGateway, msg: string(trimmedLine)}
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-					reporter.PublishFailure(ctx, streamErr)
+					if !streamUsage.PublishFailure(ctx, reporter, streamErr) {
+						reporter.PublishFailure(ctx, streamErr)
+					}
 					select {
 					case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
 					case <-ctx.Done():
@@ -658,6 +642,7 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 				return
 			}
 			if seenDone {
+				terminalDelivered = true
 				// OpenAI SSE treats data: [DONE] as the terminal event. Stop here so
 				// trailing non-spec chunks (e.g. cost metadata after DONE) are not
 				// reordered ahead of the handler-emitted terminal marker.
@@ -675,6 +660,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 			}
 		} else {
 			if !seenDone {
+				if ctx.Err() != nil {
+					return
+				}
 				for _, pending := range thinkingState.Flush() {
 					reasoningCapture.Observe(pending)
 					if !emitTranslated(pending) {
@@ -715,10 +703,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 					}
 				}
 			}
+			terminalDelivered = true
 			cacheOpenAICompatReasoningTurns(ctx, reasoningCapture.Finish())
 		}
-		// Ensure we record the request if no usage chunk was ever seen
-		reporter.EnsurePublished(ctx)
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }

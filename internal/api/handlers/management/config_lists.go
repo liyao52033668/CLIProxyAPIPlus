@@ -623,18 +623,11 @@ func (h *Handler) PutOpenAICompat(c *gin.Context) {
 		}
 		arr = obj.Items
 	}
-	filtered := make([]config.OpenAICompatibility, 0, len(arr))
-	for i := range arr {
-		normalizeOpenAICompatibilityEntry(&arr[i])
-		if strings.TrimSpace(arr[i].BaseURL) != "" {
-			filtered = append(filtered, arr[i])
-		}
-	}
+	next := config.Config{OpenAICompatibility: arr}
+	next.SanitizeOpenAICompatibility()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	filtered = applyOpenAICompatibilityUpdatedAt(h.cfg.OpenAICompatibility, filtered, time.Now().UTC())
-	h.cfg.OpenAICompatibility = filtered
-	h.cfg.SanitizeOpenAICompatibility()
+	h.cfg.OpenAICompatibility = applyOpenAICompatibilityUpdatedAt(h.cfg.OpenAICompatibility, next.OpenAICompatibility, time.Now().UTC())
 	h.persistLocked(c)
 }
 func (h *Handler) PatchOpenAICompat(c *gin.Context) {
@@ -643,7 +636,9 @@ func (h *Handler) PatchOpenAICompat(c *gin.Context) {
 		Priority              *int                                `json:"priority"`
 		Prefix                *string                             `json:"prefix"`
 		Disabled              *bool                               `json:"disabled"`
+		DisableCooling        *bool                               `json:"disable-cooling"`
 		BaseURL               *string                             `json:"base-url"`
+		ProxyURL              *string                             `json:"proxy-url"`
 		ModelsFetchURL        *string                             `json:"models-fetch-url"`
 		APIKeyEntries         *[]config.OpenAICompatibilityAPIKey `json:"api-key-entries"`
 		Models                *[]config.OpenAICompatibilityModel  `json:"models"`
@@ -697,6 +692,9 @@ func (h *Handler) PatchOpenAICompat(c *gin.Context) {
 	if body.Value.Disabled != nil {
 		entry.Disabled = *body.Value.Disabled
 	}
+	if body.Value.DisableCooling != nil {
+		entry.DisableCooling = *body.Value.DisableCooling
+	}
 	if body.Value.BaseURL != nil {
 		trimmed := strings.TrimSpace(*body.Value.BaseURL)
 		if trimmed == "" {
@@ -707,8 +705,11 @@ func (h *Handler) PatchOpenAICompat(c *gin.Context) {
 		}
 		entry.BaseURL = trimmed
 	}
+	if body.Value.ProxyURL != nil {
+		entry.ProxyURL = strings.TrimSpace(*body.Value.ProxyURL)
+	}
 	if body.Value.APIKeyEntries != nil {
-		entry.APIKeyEntries = append([]config.OpenAICompatibilityAPIKey(nil), (*body.Value.APIKeyEntries)...)
+		entry.APIKeyEntries = *body.Value.APIKeyEntries
 	}
 	if body.Value.Models != nil {
 		entry.Models = append([]config.OpenAICompatibilityModel(nil), (*body.Value.Models)...)
@@ -734,7 +735,6 @@ func (h *Handler) PatchOpenAICompat(c *gin.Context) {
 	if body.Value.QuotaDivisor != nil {
 		entry.QuotaDivisor = body.Value.QuotaDivisor
 	}
-	normalizeOpenAICompatibilityEntry(&entry)
 	now := time.Now().UTC()
 	entry.UpdatedAt = &now
 	h.cfg.OpenAICompatibility[targetIndex] = entry
@@ -1425,24 +1425,6 @@ func (h *Handler) DeleteCodexKey(c *gin.Context) {
 	})
 }
 
-func normalizeOpenAICompatibilityEntry(entry *config.OpenAICompatibility) {
-	if entry == nil {
-		return
-	}
-	// Trim base-url; empty base-url indicates provider should be removed by sanitization
-	entry.BaseURL = strings.TrimSpace(entry.BaseURL)
-	entry.ModelsFetchURL = strings.TrimSpace(entry.ModelsFetchURL)
-	entry.Headers = config.NormalizeHeaders(entry.Headers)
-	existing := make(map[string]struct{}, len(entry.APIKeyEntries))
-	for i := range entry.APIKeyEntries {
-		trimmed := strings.TrimSpace(entry.APIKeyEntries[i].APIKey)
-		entry.APIKeyEntries[i].APIKey = trimmed
-		if trimmed != "" {
-			existing[trimmed] = struct{}{}
-		}
-	}
-}
-
 func normalizedOpenAICompatibilityEntries(entries []config.OpenAICompatibility) []config.OpenAICompatibility {
 	if len(entries) == 0 {
 		return nil
@@ -1450,10 +1432,7 @@ func normalizedOpenAICompatibilityEntries(entries []config.OpenAICompatibility) 
 	out := make([]config.OpenAICompatibility, len(entries))
 	for i := range entries {
 		copyEntry := entries[i]
-		if len(copyEntry.APIKeyEntries) > 0 {
-			copyEntry.APIKeyEntries = append([]config.OpenAICompatibilityAPIKey(nil), copyEntry.APIKeyEntries...)
-		}
-		normalizeOpenAICompatibilityEntry(&copyEntry)
+		copyEntry.NormalizeConnection()
 		out[i] = copyEntry
 	}
 	return out

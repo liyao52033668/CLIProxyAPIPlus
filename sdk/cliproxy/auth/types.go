@@ -479,6 +479,9 @@ func (a *Auth) indexSeed() string {
 	if apiKey != "" {
 		switch {
 		case compatName != "" || strings.EqualFold(provider, "openai-compatibility"):
+			if a.Attributes["compat_index_by_id"] == "true" && strings.TrimSpace(a.ID) != "" {
+				return "id:" + strings.TrimSpace(a.ID)
+			}
 			apiPrefix = "openai-compatibility"
 		case strings.EqualFold(provider, "gemini"):
 			apiPrefix = "gemini-api-key"

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -76,18 +77,25 @@ func describeOpenAICompatibilityUpdate(oldEntry, newEntry config.OpenAICompatibi
 	newKeyCount := countAPIKeys(newEntry)
 	oldModelCount := countOpenAIModels(oldEntry.Models)
 	newModelCount := countOpenAIModels(newEntry.Models)
-	details := make([]string, 0, 3)
+	details := make([]string, 0, 7)
 	if oldEntry.Disabled != newEntry.Disabled {
 		details = append(details, fmt.Sprintf("disabled %t -> %t", oldEntry.Disabled, newEntry.Disabled))
 	}
 	if oldEntry.SupportPromptCacheKey != newEntry.SupportPromptCacheKey {
 		details = append(details, fmt.Sprintf("support-prompt-cache-key %t -> %t", oldEntry.SupportPromptCacheKey, newEntry.SupportPromptCacheKey))
 	}
+	if strings.TrimSpace(oldEntry.ProxyURL) != strings.TrimSpace(newEntry.ProxyURL) {
+		details = append(details, "proxy-url updated")
+	}
 	if oldEntry.ModelsFetchURL != newEntry.ModelsFetchURL {
 		details = append(details, "models-fetch-url updated")
 	}
 	if oldKeyCount != newKeyCount {
 		details = append(details, fmt.Sprintf("api-keys %d -> %d", oldKeyCount, newKeyCount))
+	} else if !slices.EqualFunc(oldEntry.APIKeyEntries, newEntry.APIKeyEntries, func(a, b config.OpenAICompatibilityAPIKey) bool {
+		return strings.TrimSpace(a.APIKey) == strings.TrimSpace(b.APIKey) && strings.TrimSpace(a.ProxyURL) == strings.TrimSpace(b.ProxyURL)
+	}) {
+		details = append(details, "api-key entries or per-key proxy-url updated")
 	}
 	if oldModelCount != newModelCount {
 		details = append(details, fmt.Sprintf("models %d -> %d", oldModelCount, newModelCount))
