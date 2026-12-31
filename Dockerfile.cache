@@ -16,7 +16,7 @@ FROM golang:1.26-alpine3.23
 
 # Keep in sync with ALPINE_BRANCH in Dockerfile.
 ARG ALPINE_BRANCH=v3.23
-ARG APK_MIRROR=https://mirrors.aliyun.com/alpine
+ARG APK_MIRROR=https://mirrors.cloud.tencent.com/alpine
 
 WORKDIR /app
 
