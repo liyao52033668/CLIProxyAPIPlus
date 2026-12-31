@@ -32,6 +32,7 @@ RUN set -eux; \
     for i in 1 2 3; do \
         if apk add --no-cache gcc musl-dev; then break; fi; \
         if [ "$i" = "3" ]; then exit 1; fi; \
+        echo "apk add failed (attempt $i), retrying in 5s..."; \
         sleep 5; \
     done; \
     rm -rf /var/cache/apk/*
@@ -46,6 +47,7 @@ RUN set -eux; \
     for i in 1 2 3; do \
         if go mod download; then break; fi; \
         if [ "$i" = "3" ]; then exit 1; fi; \
+        echo "go mod download failed (attempt $i), retrying in 5s..."; \
         sleep 5; \
     done; \
     go mod verify
