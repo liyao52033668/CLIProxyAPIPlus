@@ -30,7 +30,7 @@ FROM alpine:3.23
 
 # Keep in sync with ALPINE_BRANCH in Dockerfile.cache.
 ARG ALPINE_BRANCH=v3.23
-ARG APK_MIRROR=https://mirrors.aliyun.com/alpine
+ARG APK_MIRROR=https://mirrors.cloud.tencent.com/alpine
 
 # libc6-compat is required by the CGO-linked binary (go-sqlite3).
 #
