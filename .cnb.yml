@@ -99,6 +99,9 @@ main:
             fi
         - name: build dependency cache image
           type: docker:cache
+          # Covers the 10-minute no-output window (and full job duration) of the
+          # cold cache build: gcc/musl-dev from the apk mirror plus go mod download.
+          timeout: 30m
           options:
             dockerfile: Dockerfile.cache
             # Only these files are in the cache build context.
